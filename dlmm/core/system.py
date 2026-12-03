@@ -17,12 +17,17 @@ def is_windows() -> bool:
     return sys.platform == "win32"
 
 
-def _command_for_autostart() -> str:
-    """Команда запуска приложения (для реестра)."""
+def _launch_command() -> str:
+    """Команда запуска приложения (для реестра), уже с кавычками."""
     if getattr(sys, "frozen", False):
         return f'"{sys.executable}"'
     script = Path(sys.argv[0]).resolve() if sys.argv and sys.argv[0] else Path("run.py")
     return f'"{sys.executable}" "{script}"'
+
+
+def _command_for_autostart() -> str:
+    """Команда запуска приложения при входе в Windows (скрыто в трей)."""
+    return f"{_launch_command()} --hidden"
 
 
 def set_autostart(enabled: bool) -> None:
@@ -41,6 +46,22 @@ def set_autostart(enabled: bool) -> None:
                 winreg.DeleteValue(key, APP_ID)
             except FileNotFoundError:
                 pass
+
+
+def is_protocol_handler_registered() -> bool:
+    """Зарегистрирован ли протокол deadlock-mod-manager:// в HKCU."""
+    if not is_windows():
+        return False
+    import winreg  # noqa: PLC0415
+
+    try:
+        with winreg.OpenKey(
+            winreg.HKEY_CURRENT_USER, PROTO_ROOT_KEY + r"\shell\open\command"
+        ) as key:
+            value, _ = winreg.QueryValueEx(key, None)
+            return bool(value)
+    except OSError:
+        return False
 
 
 def set_protocol_handler(enabled: bool) -> None:
@@ -65,7 +86,7 @@ def set_protocol_handler(enabled: bool) -> None:
             pass
         return
 
-    command = f'"{_exe_path()}" "%1"'
+    command = f'{_launch_command()} "%1"'
     with winreg.CreateKey(
         winreg.HKEY_CURRENT_USER, PROTO_ROOT_KEY
     ) as key:
@@ -90,13 +111,6 @@ def _delete_tree(winreg, hive_key, subkey: str) -> None:
         winreg.DeleteKey(hive_key, subkey)
     except OSError:
         pass
-
-
-def _exe_path() -> str:
-    if getattr(sys, "frozen", False):
-        return sys.executable
-    script = Path(sys.argv[0]).resolve() if sys.argv and sys.argv[0] else Path("run.py")
-    return f"{sys.executable} {script}"
 
 
 def open_in_explorer(path: str | Path) -> None:

@@ -18,10 +18,18 @@
   deadlock-mod-manager:https://gamebanana.com/mmdl/{file_id},Mod,{mod_id} —
   GameBanana знает о нашем менеджере и даёт кнопку «установить в один клик»
   (протокол регистрируется установщиком, см. scripts/installer.iss).
+
+Файлы модов Deadlock на GameBanana — это, как правило, .zip-архивы с
+внутренним .vpk (например, the_gifter_santa_drifter.zip -> pak16_dir.vpk),
+поэтому распаковка выполняется в dlmm.core.mods, а здесь мы только скачиваем
+архив и проверяем его контрольную сумму.
 """
 from __future__ import annotations
 
+import hashlib
+import os
 import re
+import threading
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -30,14 +38,24 @@ import requests
 from dlmm import __version__
 from dlmm.config import GAMEBANANA_GAME_ID
 
+# Поддерживаем все варианты, которые встречаются на практике:
+#   deadlock-mod-manager:https://gamebanana.com/mmdl/1914510,Mod,711092
+#   deadlock-mod-manager://https://gamebanana.com/mmdl/...
+#   https://gamebanana.com/mmdl/1914510,Mod,711092
+#   gamebanana.com/mmdl/1914510
 _MMDL_RE = re.compile(
-    r"deadlock-mod-manager:https?://gamebanana\.com/mmdl/(\d+)(?:,([^,]+),(\d+))?",
+    r"(?:deadlock-mod-manager:(?://)?)?"
+    r"(?:https?://)?"
+    r"(?:www\.)?gamebanana\.com/mmdl/(\d+)"
+    r"(?:,[^,]*,\s*(\d+))?",
     re.IGNORECASE,
 )
 
+_WINDOWS_BAD_CHARS = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
+
 
 class GameBananaError(RuntimeError):
-    """Ошибка API GameBanana (сеть, HTTP, формат ответа)."""
+    """Ошибка API GameBanana (сеть, HTTP, формат ответа, контрольная сумма)."""
 
 
 class DownloadCancelled(RuntimeError):
@@ -77,16 +95,33 @@ class ModFile:
     date_added: int = 0
 
 
+def safe_filename(name: str, fallback: str = "mod.vpk") -> str:
+    """Имя файла без путей и символов, запрещённых в Windows.
+
+    GameBanana иногда отдаёт имена с пробелами/юникодом; путь всё равно
+    должен остаться внутри каталога загрузок и корректно открываться.
+    """
+    text = str(name or "").replace("\\", "/").rsplit("/", 1)[-1]
+    text = _WINDOWS_BAD_CHARS.sub("_", text).strip(" .")
+    if not text or text in {".", ".."}:
+        text = fallback
+    # Запас для MAX_PATH: каталог загрузок и так не короткий.
+    if len(text) > 160:
+        stem, suffix = os.path.splitext(text)
+        text = stem[: 160 - len(suffix)] + suffix
+    return text
+
+
 def first_image_url(media: dict | None, prefer: str = "530") -> str:
     """Собирает URL превью из _aPreviewMedia._aImages[0]."""
     if not isinstance(media, dict):
         return ""
     images = media.get("_aImages") or []
-    if not images:
+    if not images or not isinstance(images[0], dict):
         return ""
     image = images[0]
-    base = image.get("_sBaseUrl") or ""
-    for key in (f"_sFile{prefer}", "_sFile220", "_sFile"):
+    base = str(image.get("_sBaseUrl") or "").rstrip("/")
+    for key in (f"_sFile{prefer}", "_sFile220", "_sFile100", "_sFile"):
         file_name = image.get(key)
         if base and file_name:
             return f"{base}/{file_name}"
@@ -99,12 +134,17 @@ def parse_mmdl_url(text: str) -> tuple[int, int | None] | None:
     if not match:
         return None
     file_id = int(match.group(1))
-    mod_id = int(match.group(3)) if match.group(3) else None
+    mod_id = int(match.group(2)) if match.group(2) else None
     return file_id, mod_id
 
 
 class GameBananaClient:
-    """HTTP-клиент GameBanana (requests.Session + повторное использование)."""
+    """HTTP-клиент GameBanana.
+
+    requests.Session не гарантирует потокобезопасность, а каталог, профиль и
+    загрузка работают в разных QThread, поэтому сессия создаётся отдельно для
+    каждого потока (threading.local).
+    """
 
     def __init__(
         self,
@@ -117,16 +157,23 @@ class GameBananaClient:
         self.mirror = mirror.strip().rstrip("/")
         self.game_id = game_id
         self._timeout = timeout
-        self._session = requests.Session()
-        self._session.headers.update(
-            {
-                "User-Agent": (
-                    f"DeadlockModManager/{__version__} "
-                    "(+https://github.com/1YAZVA/Deadlock-Mod-Manager)"
-                ),
-                "Accept": "application/json",
-            }
-        )
+        self._local = threading.local()
+        self._headers = {
+            "User-Agent": (
+                f"DeadlockModManager/{__version__} "
+                "(+https://github.com/1YAZVA/Deadlock-Mod-Manager)"
+            ),
+            "Accept": "application/json",
+        }
+
+    @property
+    def _session(self) -> requests.Session:
+        session = getattr(self._local, "session", None)
+        if session is None:
+            session = requests.Session()
+            session.headers.update(self._headers)
+            self._local.session = session
+        return session
 
     # ------------------------------------------------------------ транспорт
     def _get_json(self, path: str, params: dict | None = None) -> dict:
@@ -141,7 +188,9 @@ class GameBananaClient:
             data = resp.json()
         except ValueError as exc:
             raise GameBananaError("Некорректный JSON в ответе GameBanana") from exc
-        if isinstance(data, dict) and data.get("_sErrorCode"):
+        if not isinstance(data, dict):
+            raise GameBananaError("Неожиданный формат ответа GameBanana")
+        if data.get("_sErrorCode"):
             message = data.get("_sErrorMessage") or data["_sErrorCode"]
             raise GameBananaError(f"GameBanana: {message}")
         return data
@@ -162,8 +211,39 @@ class GameBananaClient:
         total = int(meta.get("_nRecordCount") or 0)
         records: list[ModRecord] = []
         for raw in data.get("_aRecords") or []:
+            if not isinstance(raw, dict):
+                continue
             record = self._parse_record(raw)
-            if record and record.model == "Mod":  # WiP и прочее не показываем
+            # WiP, Tool, Sound и прочее в каталог модов не попадают.
+            if record and record.model.casefold() == "mod":
+                records.append(record)
+        return records, total
+
+    def search_mods(
+        self, query: str, page: int = 1, per_page: int = 15
+    ) -> tuple[list[ModRecord], int]:
+        """Поиск по всему каталогу Deadlock (Util/Search/Results)."""
+        query = (query or "").strip()
+        if not query:
+            return [], 0
+        data = self._get_json(
+            "/Util/Search/Results",
+            {
+                "_sSearchString": query,
+                "_sModelName": "Mod",
+                "_idGameRow": self.game_id,
+                "_nPerpage": max(1, min(int(per_page), 15)),
+                "_nPage": max(1, int(page)),
+            },
+        )
+        meta = data.get("_aMetadata") or {}
+        total = int(meta.get("_nRecordCount") or 0)
+        records: list[ModRecord] = []
+        for raw in data.get("_aRecords") or []:
+            if not isinstance(raw, dict):
+                continue
+            record = self._parse_record(raw)
+            if record and record.model.casefold() == "mod":
                 records.append(record)
         return records, total
 
@@ -198,19 +278,27 @@ class GameBananaClient:
         data = self._get_json(f"/Mod/{mod_id}/ProfilePage")
         files: list[ModFile] = []
         for raw in data.get("_aFiles") or []:
+            if not isinstance(raw, dict) or raw.get("_bIsArchived"):
+                continue
             try:
                 file_id = int(raw.get("_idRow"))
             except (TypeError, ValueError):
                 continue
+            name = safe_filename(
+                raw.get("_sFile") or f"file_{file_id}.vpk",
+                fallback=f"file_{file_id}.vpk",
+            )
+            url = str(raw.get("_sDownloadUrl") or "").strip()
+            if url.startswith("/"):
+                url = f"https://gamebanana.com{url}"
+            if not url:
+                url = f"https://gamebanana.com/dl/{file_id}"
             files.append(
                 ModFile(
                     file_id=file_id,
-                    name=str(raw.get("_sFile") or f"file_{file_id}"),
+                    name=name,
                     size=int(raw.get("_nFilesize") or 0),
-                    download_url=str(
-                        raw.get("_sDownloadUrl")
-                        or f"https://gamebanana.com/dl/{file_id}"
-                    ),
+                    download_url=url,
                     downloads=int(raw.get("_nDownloadCount") or 0),
                     md5=str(raw.get("_sMd5Checksum") or ""),
                     date_added=int(raw.get("_tsDateAdded") or 0),
@@ -234,6 +322,7 @@ class GameBananaClient:
         dest: Path,
         progress_cb=None,      # progress_cb(done_bytes, total_bytes)
         cancel_cb=None,        # cancel_cb() -> bool  (True = отмена)
+        expected_md5: str = "",
     ) -> Path:
         """Стримит файл мода в dest (через .part, с прогрессом и отменой)."""
         if self.mirror:
@@ -241,25 +330,52 @@ class GameBananaClient:
         dest = Path(dest)
         dest.parent.mkdir(parents=True, exist_ok=True)
         tmp = dest.with_name(dest.name + ".part")
+        digest = hashlib.md5()
+        done = 0
+        total = 0
 
         try:
             with self._session.get(
-                url, stream=True, timeout=(10, 300), allow_redirects=True
+                url,
+                stream=True,
+                timeout=(10, 60),
+                allow_redirects=True,
+                # Отключаем gzip, иначе Content-Length не совпадает с числом
+                # распакованных байт и прогресс/проверка размера врут.
+                headers={"Accept-Encoding": "identity"},
             ) as resp:
                 resp.raise_for_status()
                 total = int(resp.headers.get("Content-Length") or 0)
-                done = 0
                 with open(tmp, "wb") as fh:
                     for chunk in resp.iter_content(chunk_size=256 * 1024):
                         if cancel_cb is not None and cancel_cb():
                             raise DownloadCancelled("Загрузка отменена")
-                        if chunk:
-                            fh.write(chunk)
-                            done += len(chunk)
-                            if progress_cb is not None:
-                                progress_cb(done, total)
-            tmp.rename(dest)
+                        if not chunk:
+                            continue
+                        fh.write(chunk)
+                        digest.update(chunk)
+                        done += len(chunk)
+                        if progress_cb is not None:
+                            progress_cb(done, total)
+
+            if total > 0 and done != total:
+                raise GameBananaError(
+                    f"Файл скачан не полностью ({done} из {total} байт)"
+                )
+            if expected_md5 and digest.hexdigest().lower() != expected_md5.lower():
+                raise GameBananaError(
+                    "Контрольная сумма файла не совпала — попробуйте ещё раз"
+                )
+            # os.replace перезаписывает существующий файл и на Windows
+            # (Path.rename в этом случае бросает FileExistsError).
+            os.replace(tmp, dest)
             return dest
+        except DownloadCancelled:
+            raise
+        except requests.RequestException as exc:
+            raise GameBananaError(f"Ошибка скачивания: {exc}") from exc
+        except OSError as exc:
+            raise GameBananaError(f"Не удалось сохранить файл: {exc}") from exc
         finally:
             if tmp.exists():
                 try:

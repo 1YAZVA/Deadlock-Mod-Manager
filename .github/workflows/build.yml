@@ -40,6 +40,9 @@ jobs:
       - name: Зависимости
         run: pip install -r requirements-dev.txt
 
+      - name: Тесты ядра
+        run: python -m unittest discover -s tests -v
+
       - name: Версия приложения (dlmm/__init__.py)
         shell: bash
         run: |

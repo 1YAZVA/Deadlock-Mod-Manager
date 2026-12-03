@@ -4,6 +4,7 @@ __pycache__/
 *.egg-info/
 .venv/
 venv/
+.deps/
 .python-version
 
 # Сборка (PyInstaller / Inno Setup)

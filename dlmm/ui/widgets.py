@@ -133,6 +133,8 @@ class ModCard(QFrame):
 class DownloadDialog(QDialog):
     """Диалог скачивания: прогресс, скорость, отмена."""
 
+    cancel_requested = pyqtSignal()
+
     def __init__(self, parent: QWidget | None, file_name: str) -> None:
         super().__init__(parent)
         self.setWindowTitle("Скачивание мода")
@@ -154,30 +156,34 @@ class DownloadDialog(QDialog):
         self.progress = QProgressBar()
         self.progress.setRange(0, 100)
         self.progress.setValue(0)
+        self.progress.setFormat("%p%")
         layout.addWidget(self.progress)
 
         self.status_label = QLabel("Соединение…")
         self.status_label.setObjectName("dim")
         layout.addWidget(self.status_label)
 
-        cancel_btn = QPushButton("Отмена")
-        cancel_btn.setObjectName("danger")
-        cancel_btn.clicked.connect(self._on_cancel)
+        self._cancel_btn = QPushButton("Отмена")
+        self._cancel_btn.setObjectName("danger")
+        self._cancel_btn.clicked.connect(self._on_cancel)
         row = QHBoxLayout()
         row.addStretch(1)
-        row.addWidget(cancel_btn)
+        row.addWidget(self._cancel_btn)
         layout.addLayout(row)
 
     # ------------------------------------------------------------ колбэки
-    def cancel_requested(self) -> bool:
-        return self._cancelled
-
     def _on_cancel(self) -> None:
+        if self._cancelled:
+            return
         self._cancelled = True
+        self._cancel_btn.setEnabled(False)
         self.status_label.setText("Отмена…")
+        self.cancel_requested.emit()
 
     def on_progress(self, done: int, total: int) -> None:
         if total > 0:
+            if self.progress.maximum() == 0:  # вернулись из «бегущей полосы»
+                self.progress.setRange(0, 100)
             percent = min(100, int(done * 100 / total))
             self.progress.setValue(percent)
         now = time.monotonic()
@@ -187,11 +193,11 @@ class DownloadDialog(QDialog):
             self._last_time, self._last_done = now, done
             suffix = f" из {human_size(total)} · {human_size(speed)}/с" if total else f" · {human_size(speed)}/с"
             self.status_label.setText(f"{human_size(done)}{suffix}")
-        if total <= 0:
+        if total <= 0 and self.progress.maximum() != 0:
             self.progress.setRange(0, 0)  # «бегущая полоса», размер неизвестен
 
-    def on_error(self, message: str) -> None:
-        if self._cancelled:
+    def on_error(self, message: str, cancelled: bool = False) -> None:
+        if cancelled or self._cancelled:
             self.reject()
             return
         QMessageBox.critical(self, "Ошибка скачивания", message)

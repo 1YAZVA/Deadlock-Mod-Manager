@@ -48,6 +48,18 @@ def log_path() -> Path:
     return app_data_dir() / LOG_FILENAME
 
 
+def _as_int(value, default: int, minimum: int, maximum: int) -> int:
+    try:
+        number = int(value)
+    except (TypeError, ValueError):
+        return default
+    return max(minimum, min(maximum, number))
+
+
+def _as_bool(value, default: bool) -> bool:
+    return value if isinstance(value, bool) else default
+
+
 @dataclass
 class Settings:
     """Настройки, сохраняемые в config.json."""
@@ -83,13 +95,52 @@ class Settings:
                             setattr(s, key, value)
             except (OSError, ValueError):
                 pass  # битый конфиг -> значения по умолчанию
+        s._sanitize()
         return s
 
-    def save(self) -> None:
+    def _sanitize(self) -> None:
+        """Приводит значения из старого/испорченного config.json к типам."""
+        if not isinstance(self.game_path, str):
+            self.game_path = ""
+        if not isinstance(self.game_process_name, str) or not self.game_process_name.strip():
+            self.game_process_name = DEFAULT_PROCESS_NAME
+        if not isinstance(self.api_base_url, str) or not self.api_base_url.strip():
+            self.api_base_url = "https://gamebanana.com/apiv11"
+        if not isinstance(self.download_mirror, str):
+            self.download_mirror = ""
+
+        self.minimize_to_tray = _as_bool(self.minimize_to_tray, True)
+        self.autostart = _as_bool(self.autostart, False)
+        self.launch_after_install = _as_bool(self.launch_after_install, False)
+        self.vanilla_watch_timeout = _as_int(
+            self.vanilla_watch_timeout, 180, 30, 3600
+        )
+        self.per_page = _as_int(self.per_page, 15, 1, 15)
+
+        size = self.window_size
+        if (
+            not isinstance(size, (list, tuple))
+            or len(size) != 2
+        ):
+            size = [1180, 760]
         try:
-            config_path().write_text(
+            width, height = int(size[0]), int(size[1])
+        except (TypeError, ValueError):
+            width, height = 1180, 760
+        self.window_size = [max(900, min(4096, width)), max(600, min(2400, height))]
+
+    def save(self) -> None:
+        path = config_path()
+        tmp = path.with_name(path.name + ".tmp")
+        try:
+            tmp.write_text(
                 json.dumps(asdict(self), ensure_ascii=False, indent=2),
                 encoding="utf-8",
             )
+            os.replace(tmp, path)
         except OSError:
-            pass  # не даём настройкам уронить приложение
+            try:
+                if tmp.exists():
+                    tmp.unlink()
+            except OSError:
+                pass  # не даём настройкам уронить приложение

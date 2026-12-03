@@ -2,26 +2,32 @@
 """Системный трей: иконка-логотип, контекстное меню, уведомления."""
 from __future__ import annotations
 
+from PyQt6.QtCore import QObject
 from PyQt6.QtGui import QIcon
-from PyQt6.QtWidgets import QMenu, QSystemTrayIcon, QWidget
+from PyQt6.QtWidgets import QMenu, QSystemTrayIcon
 
 from dlmm.paths import asset
 
 
-class TrayManager(QWidget):
+class TrayManager(QObject):
     """QSystemTrayIcon + меню: открыть / запустить игру / вернуть моды / выход."""
 
     def __init__(self, window, mods, settings) -> None:
-        super().__init__()
+        super().__init__(window)
         self._window = window
         self._mods = mods
+        self.available = QSystemTrayIcon.isSystemTrayAvailable()
 
         self._icon = QIcon()
         for name in ("icon.png", "icon.ico"):
             path = asset(name)
             if path.exists():
-                self._icon = QIcon(str(path))
-                break
+                icon = QIcon(str(path))
+                if not icon.isNull():
+                    self._icon = icon
+                    break
+        if self._icon.isNull():
+            self._icon = window.windowIcon()
 
         self.tray = QSystemTrayIcon(self._icon, self)
         self.tray.setToolTip("Deadlock Mod Manager")
@@ -47,10 +53,14 @@ class TrayManager(QWidget):
 
     # ---------------------------------------------------------------- API
     def show(self) -> None:
-        self.tray.show()
+        if self.available:
+            self.tray.show()
+
+    def hide(self) -> None:
+        self.tray.hide()
 
     def show_message(self, title: str, text: str, ms: int = 5000) -> None:
-        if self.tray.isVisible():
+        if self.available and self.tray.isVisible():
             self.tray.showMessage(
                 title,
                 text,

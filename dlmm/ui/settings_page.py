@@ -19,9 +19,16 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
-from dlmm.config import APP_ID, DEFAULT_PROCESS_NAME, app_data_dir
+from dlmm.api.gamebanana import GameBananaClient
+from dlmm.config import DEFAULT_PROCESS_NAME, app_data_dir
 from dlmm.core import steam
-from dlmm.core.system import open_in_explorer, set_autostart, set_protocol_handler
+from dlmm.core.system import (
+    is_protocol_handler_registered,
+    is_windows,
+    open_in_explorer,
+    set_autostart,
+    set_protocol_handler,
+)
 from dlmm.ui.workers import ApiWorker
 
 
@@ -86,13 +93,20 @@ class SettingsPage(QWidget):
         self._protocol_check = QCheckBox(
             "Открывать ссылки deadlock-mod-manager:// (кнопка «Mod installer» на GameBanana)"
         )
+        self._protocol_initial = is_protocol_handler_registered()
+        self._protocol_check.setChecked(self._protocol_initial)
+        if not is_windows():
+            self._protocol_check.setEnabled(False)
+            self._protocol_check.setToolTip(
+                "Регистрация протокола доступна только в Windows"
+            )
         form.addRow(self._tray_check)
         form.addRow(self._autostart_check)
         form.addRow(self._launch_check)
         form.addRow(self._protocol_check)
 
         self._timeout_spin = QSpinBox()
-        self._timeout_spin.setRange(60, 600)
+        self._timeout_spin.setRange(30, 3600)
         self._timeout_spin.setValue(int(settings.vanilla_watch_timeout))
         self._timeout_spin.setSuffix(" сек")
         self._timeout_spin.setToolTip(
@@ -125,12 +139,14 @@ class SettingsPage(QWidget):
 
         hint = QLabel(
             f"Данные приложения: {app_data_dir()} "
-            f"(config.json, installed.json, лог {APP_ID.lower()}.log)"
+            f"(config.json, installed.json, лог dlmm.log)"
         )
         hint.setObjectName("dim")
         hint.setWordWrap(True)
         root.addWidget(hint)
         root.addStretch(1)
+        # Длинный путь не должен выглядеть обрезанным слева при старте.
+        self._game_path_edit.setCursorPosition(0)
 
     # -------------------------------------------------------------- helpers
     def _browse_game_path(self) -> None:
@@ -156,27 +172,47 @@ class SettingsPage(QWidget):
         self._status.setText(f"Игра найдена: {found}")
 
     def _check_api(self) -> None:
+        if self._api_worker is not None and self._api_worker.isRunning():
+            return
         self._status.setText("Проверка API…")
-        self._api_worker = ApiWorker(self._client.get_feed_page, 1)
+        base = self._api_edit.text().strip() or "https://gamebanana.com/apiv11"
+        mirror = self._mirror_edit.text().strip()
+        client = GameBananaClient(base, mirror)
+        # Проверяем именно то, что введено в поле, не меняя рабочий клиент.
+        self._api_worker = ApiWorker(client.get_feed_page, 1, parent=self)
         self._api_worker.ok.connect(self._api_ok)
         self._api_worker.err.connect(self._api_err)
+        self._api_worker.finished.connect(self._api_finished)
         self._api_worker.start()
+
+    def _api_finished(self) -> None:
+        if self._api_worker is not None:
+            self._api_worker.deleteLater()
+            self._api_worker = None
 
     def _api_ok(self, result) -> None:
         records, _total = result
-        names = ", ".join(rec.name for rec in records[:3])
-        self._status.setText(
-            f"API работает. Свежие моды: {names}…"
-        )
+        names = ", ".join(rec.name for rec in records[:3]) or "—"
+        self._status.setText(f"API работает. Свежие моды: {names}…")
 
     def _api_err(self, message: str) -> None:
         self._status.setText(f"Ошибка API: {message}")
+
+    def shutdown(self) -> None:
+        """Останавливает проверку API при выходе из приложения."""
+        worker = self._api_worker
+        if worker is not None and worker.isRunning():
+            worker.wait(3000)
+            if worker.isRunning():
+                worker.terminate()
+                worker.wait(1000)
 
     # -------------------------------------------------------------- save
     def sync_from_settings(self) -> None:
         """Обновляет поля формы из текущего объекта настроек (после автоопределения пути)."""
         s = self._settings
         self._game_path_edit.setText(s.game_path)
+        self._game_path_edit.setCursorPosition(0)
         self._process_edit.setText(s.game_process_name)
         self._api_edit.setText(s.api_base_url)
         self._mirror_edit.setText(s.download_mirror)
@@ -184,10 +220,30 @@ class SettingsPage(QWidget):
         self._autostart_check.setChecked(s.autostart)
         self._launch_check.setChecked(s.launch_after_install)
         self._timeout_spin.setValue(int(s.vanilla_watch_timeout))
+        self._protocol_initial = is_protocol_handler_registered()
+        self._protocol_check.setChecked(self._protocol_initial)
 
     def _save(self) -> None:
         s = self._settings
-        s.game_path = self._game_path_edit.text().strip()
+        game_path = self._game_path_edit.text().strip()
+        if game_path:
+            # «Обзор…» может вернуть addons или game/citadel — сохраняем корень.
+            resolved = steam.normalize_game_dir(game_path)
+            if resolved is not None:
+                game_path = str(resolved)
+                self._game_path_edit.setText(game_path)
+            else:
+                answer = QMessageBox.question(
+                    self,
+                    "Путь к игре",
+                    "Выбранная папка не похожа на Deadlock (нет game/citadel).\n"
+                    "Сохранить путь всё равно?",
+                    QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                )
+                if answer != QMessageBox.StandardButton.Yes:
+                    return
+
+        s.game_path = game_path
         s.game_process_name = self._process_edit.text().strip() or DEFAULT_PROCESS_NAME
         s.api_base_url = self._api_edit.text().strip() or "https://gamebanana.com/apiv11"
         s.download_mirror = self._mirror_edit.text().strip()
@@ -196,9 +252,14 @@ class SettingsPage(QWidget):
         s.launch_after_install = self._launch_check.isChecked()
         s.vanilla_watch_timeout = self._timeout_spin.value()
 
+        protocol_enabled = self._protocol_check.isChecked()
         try:
             set_autostart(s.autostart)
-            set_protocol_handler(self._protocol_check.isChecked())
+            # Не трогаем реестр, если галочка не менялась: иначе сохранение
+            # любых настроек снимало бы регистрацию протокола.
+            if protocol_enabled != self._protocol_initial:
+                set_protocol_handler(protocol_enabled)
+                self._protocol_initial = is_protocol_handler_registered()
         except OSError as exc:
             QMessageBox.warning(
                 self, "Реестр Windows", f"Не удалось обновить настройки системы: {exc}"

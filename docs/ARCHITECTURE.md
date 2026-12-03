@@ -53,7 +53,7 @@ flowchart LR
 | `dlmm/paths.py` | пути к ресурсам с поддержкой `sys._MEIPASS` (PyInstaller) |
 | `dlmm/api/gamebanana.py` | HTTP-клиент apiv11: лента, профиль мода, стриминговое скачивание с прогрессом/отменой; парсер ссылок `mmdl` |
 | `dlmm/core/steam.py` | `SteamPath` из реестра, библиотеки из `libraryfolders.vdf`, поиск `Citadel`, `steam://rungameid/1422450`, опрос процесса игры (psutil) |
-| `dlmm/core/mods.py` | установка/удаление `.vpk`, включение/отключение (`.vpk.off`), **Vanilla** (переименование папки addons), база метаданных |
+| `dlmm/core/mods.py` | установка `.vpk` и архивов (`.zip`, `.rar`, `.7z`), многотомные VPK, включение/отключение (`.vpk.off`), **Vanilla** (переименование папки addons), база метаданных |
 | `dlmm/core/system.py` | автозапуск с Windows (HKCU Run), регистрация/удаление протокола `deadlock-mod-manager://`, открытие папок/ссылок |
 | `dlmm/ui/main_window.py` | окно: сайдбар (логотип, навигация, кнопки игры), страницы, Vanilla-вотчер, перехват закрытия окна |
 | `dlmm/ui/tray.py` | иконка трея + контекстное меню + всплывающие сообщения |
@@ -62,7 +62,7 @@ flowchart LR
 | `dlmm/ui/settings_page.py` | форма настроек, проверка API, применение системных настроек |
 | `dlmm/ui/theme.py` | палитра и глобальный QSS |
 | `dlmm/ui/widgets.py` | `ModCard`, `DownloadDialog`, форматтеры размеров |
-| `dlmm/ui/workers.py` | `ApiWorker`, `CatalogLoader`, `DownloadWorker`, `GameSessionWatcher` (все — QThread) |
+| `dlmm/ui/workers.py` | `ApiWorker`, `CatalogLoader`, `SearchLoader`, `DownloadWorker`, `GameSessionWatcher` (все — QThread) |
 
 ## Ключевые сценарии
 
@@ -74,7 +74,8 @@ ModCard.клик → ModsPage._on_install_clicked(record)
   → (если файлов много) диалог выбора     # ModFile: id, имя, размер
   → DownloadWorker(download_file)         # фон: стрим в %APPDATA%/downloads/<file_id>/
         прогресс → DownloadDialog         # процент, МБ, скорость, «Отмена»
-  → ModManager.install_vpk()              # copy2 → game/citadel/addons/
+  → ModManager.install_download()           # .vpk напрямую или распаковка архива
+  → game/citadel/addons/                    # копирование .vpk (+ части многотомных)
   → installed.json += метаданные          # mod_id, автор, file_id, дата
   → карточка «Установлен» + сигнал installed_changed
   → (настройка) steam://rungameid/1422450 # запуск игры после установки
@@ -165,10 +166,10 @@ GameBanana в `_aModManagerIntegrations` отдаёт ссылки вида
 `_nLikeCount`, `_nViewCount`, `_sVersion`, `_sProfileUrl`,
 `_aPreviewMedia._aImages[0]` → `{_sBaseUrl}/{_sFile530|_sFile220|_sFile}`.
 
-Примечание: серверный поиск (`Util/Search/Results`) на момент написания
-требует параметр `_sSearchString`, который стабильно отклоняется
-(`STRING_TOO_SHORT`) даже с валидным значением; в приложении реализован
-клиентский поиск по загруженным карточкам, серверный — в roadmap.
+Примечание: серверный поиск — `GET /Util/Search/Results` с параметрами
+`_sSearchString`, `_sModelName=Mod`, `_idGameRow=20948`, `_nPerpage`, `_nPage`.
+Ввод в строке поиска фильтрует уже загруженные карточки, Enter (или кнопка
+«Найти») запускает поиск по всему каталогу GameBanana.
 
 ## Данные и состояние
 

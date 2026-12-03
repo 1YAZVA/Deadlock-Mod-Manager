@@ -135,7 +135,8 @@ QProgressBar { background: {CARD}; border: 1px solid {BORDER};
 QProgressBar::chunk { background: qlineargradient(x1:0, y1:0, x2:1, y2:0,
     stop:0 {ACCENT_LIGHT}, stop:1 {ACCENT_DARK}); border-radius: 7px; }
 
-QScrollArea { border: none; background: transparent; }
+QScrollArea, QScrollArea > QWidget > QWidget { border: none; background: transparent; }
+QAbstractScrollArea::corner { background: transparent; }
 QScrollBar:vertical { background: transparent; width: 10px; margin: 2px; }
 QScrollBar::handle:vertical { background: {BORDER}; border-radius: 5px;
     min-height: 30px; }

@@ -1,0 +1,327 @@
+# -*- coding: utf-8 -*-
+"""Тесты ядра: разбор ссылок, установка .vpk/.zip, Vanilla, настройки."""
+from __future__ import annotations
+
+import json
+import os
+import sys
+import tempfile
+import unittest
+import zipfile
+from pathlib import Path
+from unittest import mock
+
+from dlmm.api.gamebanana import first_image_url, parse_mmdl_url, safe_filename
+from dlmm.config import Settings
+from dlmm.core.mods import ModError, ModManager
+
+
+class AppDataMixin(unittest.TestCase):
+    """Подменяет %APPDATA% на временный каталог, чтобы не трогать реальные данные."""
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory(prefix="dlmm_test_")
+        self.root = Path(self._tmp.name)
+        self._old_appdata = os.environ.get("APPDATA")
+        os.environ["APPDATA"] = str(self.root / "appdata")
+
+    def tearDown(self) -> None:
+        if self._old_appdata is None:
+            os.environ.pop("APPDATA", None)
+        else:
+            os.environ["APPDATA"] = self._old_appdata
+        self._tmp.cleanup()
+
+    def make_game(self) -> Settings:
+        settings = Settings()
+        settings.game_path = str(self.root / "Citadel")
+        (Path(settings.game_path) / "game" / "citadel").mkdir(parents=True)
+        return settings
+
+
+class UrlParsingTests(unittest.TestCase):
+    def test_variants(self) -> None:
+        self.assertEqual(
+            parse_mmdl_url(
+                "deadlock-mod-manager:https://gamebanana.com/mmdl/1914510,Mod,711092"
+            ),
+            (1914510, 711092),
+        )
+        self.assertEqual(
+            parse_mmdl_url("https://gamebanana.com/mmdl/1914510,Mod,711092"),
+            (1914510, 711092),
+        )
+        self.assertEqual(
+            parse_mmdl_url("gamebanana.com/mmdl/1914510"), (1914510, None)
+        )
+        self.assertEqual(
+            parse_mmdl_url("deadlock-mod-manager://https://gamebanana.com/mmdl/5,Mod,9"),
+            (5, 9),
+        )
+
+    def test_rejects_other_urls(self) -> None:
+        self.assertIsNone(parse_mmdl_url("https://example.com/mmdl/1"))
+        self.assertIsNone(parse_mmdl_url(""))
+        self.assertIsNone(parse_mmdl_url(None))
+
+    def test_safe_filename(self) -> None:
+        self.assertEqual(safe_filename("../a/b:c?.zip"), "b_c_.zip")
+        self.assertEqual(safe_filename("", "fallback.vpk"), "fallback.vpk")
+        self.assertEqual(safe_filename("..", "fallback.vpk"), "fallback.vpk")
+
+    def test_first_image_url(self) -> None:
+        media = {
+            "_aImages": [
+                {
+                    "_sBaseUrl": "https://images.gamebanana.com/img/ss/mods/",
+                    "_sFile530": "530-90_x.jpg",
+                }
+            ]
+        }
+        self.assertEqual(
+            first_image_url(media),
+            "https://images.gamebanana.com/img/ss/mods/530-90_x.jpg",
+        )
+        self.assertEqual(first_image_url(None), "")
+
+
+class ModManagerTests(AppDataMixin):
+    def test_addons_path_is_normalized(self) -> None:
+        settings = self.make_game()
+        addons = Path(settings.game_path) / "game" / "citadel" / "addons"
+        addons.mkdir(parents=True)
+        settings.game_path = str(addons)
+        manager = ModManager(settings)
+        source = self.root / "pak02_dir.vpk"
+        source.write_bytes(b"vpk-data")
+
+        installed = manager.install_vpk(source, {"mod_id": 2})
+        self.assertEqual(installed.path, addons / "pak02_dir.vpk")
+        self.assertTrue(installed.path.exists())
+
+    def test_install_disable_enable_delete(self) -> None:
+        settings = self.make_game()
+        manager = ModManager(settings)
+        source = self.root / "pak01_dir.vpk"
+        source.write_bytes(b"vpk-data")
+
+        installed = manager.install_vpk(source, {"mod_id": 42, "author": "tester"})
+        self.assertEqual(installed.file_name, "pak01_dir.vpk")
+        self.assertTrue(manager.is_installed(42))
+
+        mods = manager.list_installed()
+        self.assertEqual(len(mods), 1)
+        self.assertTrue(mods[0].enabled)
+        self.assertEqual(mods[0].mod_id, 42)
+
+        manager.set_enabled("pak01_dir.vpk", False)
+        mods = manager.list_installed()
+        self.assertFalse(mods[0].enabled)
+        self.assertTrue(mods[0].path.name.endswith(".off"))
+
+        manager.set_enabled("pak01_dir.vpk", True)
+        self.assertTrue(manager.list_installed()[0].enabled)
+
+        manager.delete("pak01_dir.vpk")
+        self.assertEqual(manager.list_installed(), [])
+
+    def test_zip_with_multipart_vpk_is_one_mod(self) -> None:
+        settings = self.make_game()
+        manager = ModManager(settings)
+        archive = self.root / "mod.zip"
+        with zipfile.ZipFile(archive, "w") as zf:
+            zf.writestr("folder/pak07_dir.vpk", b"dir")
+            zf.writestr("folder/pak07_000.vpk", b"chunk")
+
+        installed = manager.install_download(archive, {"mod_id": 7})
+        self.assertEqual(len(installed), 2)
+        mods = manager.list_installed()
+        self.assertEqual([m.file_name for m in mods], ["pak07_dir.vpk"])
+
+        manager.delete("pak07_dir.vpk")
+        self.assertEqual(manager.list_installed(), [])
+
+    def test_zip_without_vpk_raises(self) -> None:
+        settings = self.make_game()
+        manager = ModManager(settings)
+        archive = self.root / "bad.zip"
+        with zipfile.ZipFile(archive, "w") as zf:
+            zf.writestr("readme.txt", "no mods here")
+        with self.assertRaises(ModError):
+            manager.install_download(archive, {})
+
+    def test_zip_detected_by_magic_not_extension(self) -> None:
+        """Ссылка «на файл» с GameBanana отдаёт zip без правильного расширения."""
+        settings = self.make_game()
+        manager = ModManager(settings)
+        archive = self.root / "gamebanana_1.vpk"
+        with zipfile.ZipFile(archive, "w") as zf:
+            zf.writestr("pak01_dir.vpk", b"vpk-inside-zip")
+        installed = manager.install_download(archive, {"mod_id": 5})
+        self.assertEqual([item.file_name for item in installed], ["pak01_dir.vpk"])
+
+    def test_broken_archive_reports_error(self) -> None:
+        settings = self.make_game()
+        manager = ModManager(settings)
+        archive = self.root / "mod.rar"
+        archive.write_bytes(b"not really rar")
+        with self.assertRaises(ModError) as ctx:
+            manager.install_download(archive, {})
+        self.assertIn("распаковать", str(ctx.exception).lower())
+
+    def test_tar_archive_is_installed(self) -> None:
+        from dlmm.core.mods import _archive_tools
+
+        if not _archive_tools(self.root / "x.tar"):
+            self.skipTest("нет доступного архиватора")
+        import tarfile
+
+        settings = self.make_game()
+        manager = ModManager(settings)
+        vpk = self.root / "pak99_dir.vpk"
+        vpk.write_bytes(b"vpk-in-tar")
+        archive = self.root / "mod.tar"
+        with tarfile.open(archive, "w") as tf:
+            tf.add(vpk, arcname="sub/pak99_dir.vpk")
+        installed = manager.install_download(archive, {"mod_id": 99})
+        self.assertEqual([item.file_name for item in installed], ["pak99_dir.vpk"])
+
+    def test_multipart_toggle_and_stale_chunks(self) -> None:
+        settings = self.make_game()
+        manager = ModManager(settings)
+        first = self.root / "first.zip"
+        with zipfile.ZipFile(first, "w") as zf:
+            zf.writestr("pak07_dir.vpk", b"dir")
+            zf.writestr("pak07_000.vpk", b"chunk0")
+            zf.writestr("pak07_001.vpk", b"chunk1")
+        manager.install_download(first, {"mod_id": 7})
+
+        # Отключение переименовывает и части, иначе они станут «отдельными модами».
+        manager.set_enabled("pak07_dir.vpk", False)
+        mods = manager.list_installed()
+        self.assertEqual(len(mods), 1)
+        self.assertFalse(mods[0].enabled)
+        addons = manager.addons_dir
+        self.assertTrue((addons / "pak07_001.vpk.off").exists())
+
+        manager.set_enabled("pak07_dir.vpk", True)
+        self.assertTrue((addons / "pak07_001.vpk").exists())
+
+        # Новая версия с меньшим числом частей не должна оставлять хвост.
+        second = self.root / "second.zip"
+        with zipfile.ZipFile(second, "w") as zf:
+            zf.writestr("pak07_dir.vpk", b"dir2")
+            zf.writestr("pak07_000.vpk", b"chunk0-new")
+        manager.install_download(second, {"mod_id": 7})
+        self.assertFalse((addons / "pak07_001.vpk").exists())
+        self.assertEqual(len(manager.list_installed()), 1)
+
+    def test_canonical_vpk_conflict_between_mods(self) -> None:
+        settings = self.make_game()
+        manager = ModManager(settings)
+        source = self.root / "pak09_dir.vpk"
+        source.write_bytes(b"mod-a")
+        manager.install_vpk(source, {"mod_id": 1, "mod_name": "A"})
+        source.write_bytes(b"mod-b")
+        with self.assertRaises(ModError) as ctx:
+            manager.install_vpk(source, {"mod_id": 2, "mod_name": "B"})
+        self.assertIn("занят", str(ctx.exception).lower())
+
+        # Обновление того же мода перезаписывает файл без «(2)».
+        manager.install_vpk(source, {"mod_id": 1, "mod_name": "A"})
+        names = [m.file_name for m in manager.list_installed()]
+        self.assertEqual(names, ["pak09_dir.vpk"])
+
+    def test_vanilla_roundtrip(self) -> None:
+        settings = self.make_game()
+        manager = ModManager(settings)
+        for name in ("pak01_dir.vpk", "pak02_dir.vpk"):
+            (self.root / name).write_bytes(b"x")
+            manager.install_vpk(self.root / name)
+        manager.set_enabled("pak02_dir.vpk", False)
+
+        moved = manager.disable_for_vanilla()
+        self.assertEqual(moved, 2)
+        self.assertTrue(manager.is_vanilla_active())
+        self.assertFalse(manager.addons_dir.exists())
+
+        self.assertTrue(manager.restore_after_vanilla())
+        self.assertFalse(manager.is_vanilla_active())
+        self.assertEqual(len(manager.list_installed()), 2)
+
+    def test_restore_merges_recreated_addons(self) -> None:
+        settings = self.make_game()
+        manager = ModManager(settings)
+        (self.root / "pak01_dir.vpk").write_bytes(b"x")
+        manager.install_vpk(self.root / "pak01_dir.vpk")
+        manager.disable_for_vanilla()
+
+        # Игра пересоздала addons и положила туда файл с тем же именем.
+        manager.addons_dir.mkdir(parents=True)
+        (manager.addons_dir / "pak01_dir.vpk").write_bytes(b"other")
+
+        self.assertTrue(manager.restore_after_vanilla())
+        self.assertFalse(manager.is_vanilla_active())
+        names = {p.name for p in manager.addons_dir.iterdir()}
+        self.assertIn("pak01_dir.vpk", names)
+        self.assertTrue(any(name.startswith("pak01_dir (2)") for name in names))
+
+
+class SettingsTests(AppDataMixin):
+    def test_bad_config_is_sanitized(self) -> None:
+        from dlmm.config import config_path
+
+        path = config_path()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(
+            json.dumps(
+                {
+                    "per_page": 999,
+                    "vanilla_watch_timeout": -5,
+                    "window_size": "broken",
+                    "minimize_to_tray": "yes",
+                    "game_path": 123,
+                }
+            ),
+            encoding="utf-8",
+        )
+        settings = Settings.load()
+        self.assertEqual(settings.per_page, 15)
+        self.assertEqual(settings.vanilla_watch_timeout, 30)
+        self.assertEqual(settings.window_size, [1180, 760])
+        self.assertTrue(settings.minimize_to_tray)
+        self.assertEqual(settings.game_path, "")
+
+    def test_roundtrip(self) -> None:
+        settings = Settings()
+        settings.game_path = "C:/Games/Citadel"
+        settings.per_page = 7
+        settings.window_size = [1200, 800]
+        settings.save()
+        loaded = Settings.load()
+        self.assertEqual(loaded.game_path, "C:/Games/Citadel")
+        self.assertEqual(loaded.per_page, 7)
+        self.assertEqual(loaded.window_size, [1200, 800])
+
+
+class SteamPathTests(AppDataMixin):
+    def test_is_game_dir(self) -> None:
+        from dlmm.core.steam import is_game_dir, normalize_game_dir
+
+        settings = self.make_game()
+        root = Path(settings.game_path)
+        self.assertTrue(is_game_dir(root))
+        self.assertFalse(is_game_dir(self.root / "nope"))
+
+        addons = root / "game" / "citadel" / "addons"
+        addons.mkdir(parents=True)
+        self.assertTrue(is_game_dir(addons))
+        self.assertEqual(normalize_game_dir(addons), root)
+
+        inner = root / "game" / "citadel"
+        self.assertTrue(is_game_dir(inner))
+        self.assertEqual(normalize_game_dir(inner), root)
+
+
+if __name__ == "__main__":
+    unittest.main()

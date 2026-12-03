@@ -67,20 +67,62 @@ def find_game_dir(game_dir_name: str = DEFAULT_GAME_DIR_NAME) -> Path | None:
         return None
     for lib in get_library_folders(steam):
         candidate = lib / "steamapps" / "common" / game_dir_name
-        if candidate.exists():
+        if is_game_dir(candidate):
             return candidate
     return None
 
 
-def launch_game() -> None:
-    """Запуск Deadlock через Steam: steam://rungameid/1422450."""
-    url = f"steam://rungameid/{STEAM_APPID}"
-    if is_windows():
-        os.startfile(url)  # type: ignore[attr-defined]  # noqa: S606
-    else:
-        import webbrowser  # noqa: PLC0415
+def normalize_game_dir(path: str | Path | None) -> Path | None:
+    """Возвращает корень игры (…/steamapps/common/Citadel) или None.
 
-        webbrowser.open(url)
+    Пользователь может выбрать в проводнике саму Citadel, внутреннюю
+    `game/citadel` или папку `addons` — все варианты приводим к корню игры,
+    иначе моды попали бы в несуществующий `<выбранная>/game/citadel/addons`.
+    """
+    if not path:
+        return None
+    candidate = Path(path)
+    if not candidate.is_dir():
+        return None
+    if (candidate / "game" / "citadel").is_dir():
+        return candidate
+    if candidate.name.lower() == "citadel" and candidate.parent.name.lower() == "game":
+        root = candidate.parent.parent
+        if (root / "game" / "citadel").is_dir():
+            return root
+    if candidate.name.lower() == "addons" and candidate.parent.name.lower() == "citadel":
+        root = candidate.parent.parent.parent
+        if (root / "game" / "citadel").is_dir():
+            return root
+    return None
+
+
+def is_game_dir(path: str | Path | None) -> bool:
+    """Похожа ли папка на каталог Deadlock (Citadel).
+
+    Проверяем наличие game/citadel, а не только существование пути: иначе
+    случайно выбранная папка превращалась в «игру» с пустым addons.
+    """
+    return normalize_game_dir(path) is not None
+
+
+def launch_game() -> bool:
+    """Запуск Deadlock через Steam: steam://rungameid/1422450.
+
+    Возвращает False, если Windows не смогла передать ссылку Steam
+    (например, Steam не установлен) — вызывающий код покажет ошибку.
+    """
+    url = f"steam://rungameid/{STEAM_APPID}"
+    try:
+        if is_windows():
+            os.startfile(url)  # type: ignore[attr-defined]  # noqa: S606
+        else:
+            import webbrowser  # noqa: PLC0415
+
+            webbrowser.open(url)
+        return True
+    except OSError:
+        return False
 
 
 def is_game_running(process_name: str = "citadel.exe") -> bool:

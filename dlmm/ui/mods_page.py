@@ -7,7 +7,12 @@ from pathlib import Path
 
 from PyQt6.QtCore import Qt, QTimer, QUrl, pyqtSignal
 from PyQt6.QtGui import QPixmap
-from PyQt6.QtNetwork import QNetworkAccessManager, QNetworkReply, QNetworkRequest
+from PyQt6.QtNetwork import (
+    QNetworkAccessManager,
+    QNetworkDiskCache,
+    QNetworkReply,
+    QNetworkRequest,
+)
 from PyQt6.QtWidgets import (
     QDialog,
     QGridLayout,
@@ -21,16 +26,18 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
+from dlmm import __version__
 from dlmm.api.gamebanana import (
     ModFile,
     ModRecord,
     parse_mmdl_url,
+    safe_filename,
 )
 from dlmm.config import app_data_dir
 from dlmm.core import steam
 from dlmm.core.mods import ModError
 from dlmm.ui.widgets import DownloadDialog, ModCard, human_size
-from dlmm.ui.workers import ApiWorker, CatalogLoader, DownloadWorker
+from dlmm.ui.workers import ApiWorker, CatalogLoader, DownloadWorker, SearchLoader
 
 
 class ModsPage(QWidget):
@@ -48,11 +55,24 @@ class ModsPage(QWidget):
         self._page = 0            # последняя загруженная страница ленты
         self._total = 0
         self._loader: CatalogLoader | None = None
+        self._search_worker: SearchLoader | None = None
+        self._search_mode = False
+        self._search_query = ""
+        self._search_page = 0
+        self._pending_search: str | None = None
+        self._no_more = False
         self._profile_worker: ApiWorker | None = None
+        self._profile_record: ModRecord | None = None
         self._download_worker: DownloadWorker | None = None
         self._download_dialog: DownloadDialog | None = None
+        self._download_ctx: tuple[ModRecord, dict, ModFile] | None = None
         self._pending_file_id: int | None = None  # для установки по ссылке 1-клик
+
         self._nam = QNetworkAccessManager(self)
+        cache = QNetworkDiskCache(self)
+        cache.setCacheDirectory(str(app_data_dir() / "cache"))
+        cache.setMaximumCacheSize(256 * 1024 * 1024)
+        self._nam.setCache(cache)
 
         root = QVBoxLayout(self)
         root.setContentsMargins(20, 16, 20, 12)
@@ -78,11 +98,16 @@ class ModsPage(QWidget):
         search_row = QHBoxLayout()
         self._search = QLineEdit()
         self._search.setPlaceholderText(
-            "Поиск по загруженным модам (название, автор, категория)…"
+            "Поиск: Enter — по всему каталогу, ввод — фильтр загруженных…"
         )
         self._search.setClearButtonEnabled(True)
         self._search.textChanged.connect(self._on_search_changed)
+        self._search.returnPressed.connect(self._start_search)
         search_row.addWidget(self._search, 1)
+        self._search_btn = QPushButton("Найти")
+        self._search_btn.setToolTip("Искать по всему каталогу GameBanana (Enter)")
+        self._search_btn.clicked.connect(self._start_search)
+        search_row.addWidget(self._search_btn)
         root.addLayout(search_row)
 
         # --- сетка карточек
@@ -118,56 +143,176 @@ class ModsPage(QWidget):
     # ------------------------------------------------------------- каталог
     def refresh(self) -> None:
         """Сбрасывает каталог и грузит первую страницу ленты."""
+        if self._loader is not None and self._loader.isRunning():
+            return
+        if self._search_worker is not None and self._search_worker.isRunning():
+            return
+        self._pending_search = None
+        self._search_mode = False
+        self._search_query = ""
+        self._search_page = 0
+        self._no_more = False
         self._cards.clear()
         self._page = 0
         self._total = 0
         self._relayout()
         self._fetch()
 
+    def _start_search(self) -> None:
+        """Ищет по всему каталогу GameBanana (кнопка «Найти» / Enter)."""
+        query = self._search.text().strip()
+        if len(query) < 2:
+            self._error_label.setText("Введите хотя бы 2 символа для поиска.")
+            self._error_label.show()
+            return
+        # Если каталог ещё грузится, запоминаем запрос и выполним его сразу
+        # после завершения текущего запроса — иначе Enter «терялся».
+        if (
+            (self._loader is not None and self._loader.isRunning())
+            or (self._search_worker is not None and self._search_worker.isRunning())
+        ):
+            self._pending_search = query
+            self._count_label.setText(f"Поиск «{query}» начнётся после загрузки…")
+            return
+        self._run_search(query)
+
+    def _run_search(self, query: str) -> None:
+        self._pending_search = None
+        self._error_label.hide()
+        self._search_mode = True
+        self._search_query = query
+        self._search_page = 0
+        self._no_more = False
+        self._total = 0
+        self._cards.clear()
+        self._relayout()
+        self._fetch()
+
+    def _run_pending_search(self) -> None:
+        query = self._pending_search
+        if query is None:
+            return
+        self._pending_search = None
+        if query == self._search.text().strip():
+            self._run_search(query)
+
     def _fetch(self) -> None:
+        if self._search_mode:
+            self._fetch_search()
+            return
+        if self._loader is not None and self._loader.isRunning():
+            return
         self._set_busy(True)
         self._error_label.hide()
-        self._loader = CatalogLoader(self._client, self._page + 1, self._settings.per_page)
+        self._loader = CatalogLoader(
+            self._client, self._page + 1, self._settings.per_page, parent=self
+        )
         self._loader.got.connect(self._on_loaded)
         self._loader.err.connect(self._on_error)
+        self._loader.finished.connect(self._on_loader_finished)
         self._loader.start()
+
+    def _fetch_search(self) -> None:
+        if self._search_worker is not None and self._search_worker.isRunning():
+            return
+        self._set_busy(True)
+        self._error_label.hide()
+        self._search_worker = SearchLoader(
+            self._client,
+            self._search_query,
+            self._search_page + 1,
+            self._settings.per_page,
+            parent=self,
+        )
+        self._search_worker.got.connect(self._on_search_loaded)
+        self._search_worker.err.connect(self._on_error)
+        self._search_worker.finished.connect(self._on_search_finished)
+        self._search_worker.start()
+
+    def _on_search_finished(self) -> None:
+        if self._search_worker is not None:
+            self._search_worker.deleteLater()
+            self._search_worker = None
+        QTimer.singleShot(0, self._run_pending_search)
+
+    def _on_search_loaded(self, records: list, total: int) -> None:
+        self._search_page += 1
+        self._total = total
+        if not records:
+            self._no_more = True
+        self._append_records(records)
+        self._update_counts()
+        self._set_busy(False)
+
+    def _on_loader_finished(self) -> None:
+        if self._loader is not None:
+            self._loader.deleteLater()
+            self._loader = None
+        QTimer.singleShot(0, self._run_pending_search)
 
     def _set_busy(self, busy: bool) -> None:
         self._refresh_btn.setEnabled(not busy)
-        self._more_btn.setEnabled(not busy)
+        self._more_btn.setEnabled(not busy and not self._exhausted())
+        self._search_btn.setEnabled(not busy)
         self._more_btn.setText("Загрузка…" if busy else "Загрузить ещё")
 
-    def _on_loaded(self, records: list, next_page: int, total: int) -> None:
-        self._page = next_page - 1
-        self._total = total
+    def _exhausted(self) -> bool:
+        """Все доступные записи уже загружены — «Загрузить ещё» не нужен."""
+        if self._no_more:
+            return True
+        return self._total > 0 and len(self._cards) >= self._total
+
+    def _append_records(self, records: list) -> None:
         installed_ids = {
             mod.mod_id for mod in self._mods.list_installed() if mod.mod_id is not None
         }
+        known_ids = {card.record.mod_id for card in self._cards}
         for record in records:
+            # При пагинации лента может «сдвинуться» и отдать уже загруженный мод.
+            if record.mod_id in known_ids:
+                continue
+            known_ids.add(record.mod_id)
             card = ModCard(record, installed=record.mod_id in installed_ids)
             card.install_requested.connect(self._on_install_clicked)
             self._cards.append(card)
             if record.preview_url:
                 self._load_preview(card)
         self._relayout()
+
+    def _on_loaded(self, records: list, next_page: int, total: int) -> None:
+        self._page = next_page - 1
+        self._total = total
+        self._append_records(records)
         self._update_counts()
         self._set_busy(False)
 
     def _on_error(self, message: str) -> None:
         self._set_busy(False)
-        self._error_label.setText(f"Ошибка загрузки каталога: {message}")
+        prefix = "Ошибка поиска" if self._search_mode else "Ошибка загрузки каталога"
+        self._error_label.setText(f"{prefix}: {message}")
         self._error_label.show()
-        self._count_label.setText("Каталог недоступен")
+        self._count_label.setText("Каталог недоступен — нажмите «Обновить»")
 
     def _update_counts(self) -> None:
         visible = self._visible_cards()
-        if self._search.text().strip():
+        if self._search_mode:
+            if self._search.text().strip() and self._search.text().strip() != self._search_query:
+                self._count_label.setText(
+                    f"Поиск «{self._search_query}»: показано {len(visible)} "
+                    f"из {len(self._cards)}"
+                )
+            else:
+                self._count_label.setText(
+                    f"Поиск «{self._search_query}»: {len(self._cards)} "
+                    f"из ~{self._total} совпадений"
+                )
+        elif self._search.text().strip():
             self._count_label.setText(
                 f"Найдено: {len(visible)} из загруженных {len(self._cards)}"
             )
         else:
             self._count_label.setText(
-                f"Показано: {len(self._cards)} из ~{self._total} модов Deadlock"
+                f"Показано: {len(self._cards)} из ~{self._total} записей Deadlock"
             )
 
     def _on_search_changed(self) -> None:
@@ -225,14 +370,23 @@ class ModsPage(QWidget):
 
     # -------------------------------------------------------------- превью
     def _load_preview(self, card: ModCard) -> None:
-        reply = self._nam.get(QNetworkRequest(QUrl(card.record.preview_url)))
+        request = QNetworkRequest(QUrl(card.record.preview_url))
+        request.setHeader(
+            QNetworkRequest.KnownHeaders.UserAgentHeader,
+            f"DeadlockModManager/{__version__}",
+        )
+        reply = self._nam.get(request)
         reply.finished.connect(lambda r=reply, c=card: self._preview_done(r, c))
 
     def _preview_done(self, reply: QNetworkReply, card: ModCard) -> None:
-        data = bytes(reply.readAll())
-        error = reply.error()
-        reply.deleteLater()
-        if error != QNetworkReply.NetworkError.NoErrorError:
+        try:
+            data = bytes(reply.readAll())
+            error = reply.error()
+        finally:
+            reply.deleteLater()
+        # В PyQt6 enum называется NoError; NoErrorError не существует и ронял
+        # приложение при загрузке любого превью.
+        if error != QNetworkReply.NetworkError.NoError or not data:
             return
         pixmap = QPixmap()
         if pixmap.loadFromData(data):
@@ -245,14 +399,36 @@ class ModsPage(QWidget):
                 self, "Уже установлено", f"«{record.name}» уже установлен."
             )
             return
-        self._profile_worker = ApiWorker(self._client.get_mod_profile, record.mod_id)
-        self._profile_worker.ok.connect(lambda profile, rec=record: self._on_profile(rec, profile))
-        self._profile_worker.err.connect(
-            lambda msg: QMessageBox.warning(self, "GameBanana", msg)
-        )
-        self._profile_worker.start()
+        self._request_profile(record, None)
 
-    def _on_profile(self, record: ModRecord, profile: dict) -> None:
+    def _request_profile(self, record: ModRecord, file_id: int | None) -> bool:
+        """Запускает загрузку профиля; True — запрос поставлен в очередь."""
+        if self._profile_worker is not None and self._profile_worker.isRunning():
+            return False
+        self._profile_record = record
+        self._pending_file_id = file_id
+        worker = ApiWorker(self._client.get_mod_profile, record.mod_id, parent=self)
+        self._profile_worker = worker
+        worker.ok.connect(self._on_profile_loaded)
+        worker.err.connect(self._on_profile_error)
+        worker.finished.connect(self._on_profile_finished)
+        worker.start()
+        return True
+
+    def _on_profile_finished(self) -> None:
+        if self._profile_worker is not None:
+            self._profile_worker.deleteLater()
+            self._profile_worker = None
+        self._profile_record = None
+        self._pending_file_id = None
+
+    def _on_profile_error(self, message: str) -> None:
+        QMessageBox.warning(self, "GameBanana", message)
+
+    def _on_profile_loaded(self, profile: dict) -> None:
+        record = self._profile_record
+        if record is None:
+            return
         files: list[ModFile] = profile.get("files") or []
         if not files:
             QMessageBox.information(
@@ -303,24 +479,56 @@ class ModsPage(QWidget):
         return chosen[0]
 
     def _start_download(self, record: ModRecord, profile: dict, file_item: ModFile) -> None:
-        dest = app_data_dir() / "downloads" / str(file_item.file_id) / file_item.name
-        self._download_dialog = DownloadDialog(self, file_item.name)
-        self._download_worker = DownloadWorker(self._client, file_item.download_url, dest)
-        self._download_worker.progress.connect(self._download_dialog.on_progress)
-        self._download_worker.done.connect(
-            lambda path, rec=record, prof=profile, f=file_item: self._on_downloaded(rec, prof, f, path)
-        )
-        self._download_worker.err.connect(self._download_dialog.on_error)
-        self._download_worker.start()
-        self._download_dialog.exec()
-        self._download_dialog = None
-        self._download_worker = None
+        if self._download_worker is not None and self._download_worker.isRunning():
+            return
+        name = safe_filename(file_item.name, fallback=f"mod_{file_item.file_id}.vpk")
+        dest = app_data_dir() / "downloads" / str(file_item.file_id) / name
+        self._download_ctx = (record, profile, file_item)
 
-    def _on_downloaded(
-        self, record: ModRecord, profile: dict, file_item: ModFile, path: Path
-    ) -> None:
+        dialog = DownloadDialog(self, name)
+        self._download_dialog = dialog
+        worker = DownloadWorker(
+            self._client,
+            file_item.download_url,
+            dest,
+            expected_md5=file_item.md5,
+            parent=self,
+        )
+        self._download_worker = worker
+        worker.progress.connect(dialog.on_progress)
+        worker.done.connect(self._on_downloaded)
+        worker.err.connect(self._on_download_error)
+        worker.finished.connect(self._on_download_finished)
+        # Кнопка «Отмена» и закрытие окна диалога должны реально остановить
+        # загрузку, а не просто перекрасить подпись.
+        dialog.cancel_requested.connect(worker.cancel)
+        dialog.rejected.connect(worker.cancel)
+        worker.start()
+        dialog.exec()
+
+    def _on_download_finished(self) -> None:
+        if self._download_worker is not None:
+            self._download_worker.deleteLater()
+            self._download_worker = None
+        self._download_ctx = None
+        if self._download_dialog is not None:
+            self._download_dialog.deleteLater()
+            self._download_dialog = None
+
+    def _on_download_error(self, message: str) -> None:
+        worker = self._download_worker
+        cancelled = bool(worker is not None and worker.was_cancelled)
+        if self._download_dialog is not None:
+            self._download_dialog.on_error(message, cancelled=cancelled)
+
+    def _on_downloaded(self, path: Path) -> None:
+        context = self._download_ctx
+        if context is None:
+            return
+        record, profile, file_item = context
         if self._download_dialog is not None:
             self._download_dialog.accept()
+
         meta = {
             "mod_id": record.mod_id,
             "mod_name": profile.get("name") or record.name,
@@ -329,15 +537,24 @@ class ModsPage(QWidget):
             "installed_at": time.strftime("%Y-%m-%d %H:%M"),
         }
         try:
-            installed = self._mods.install_vpk(path, meta)
+            installed = self._mods.install_download(path, meta)
         except ModError as exc:
             QMessageBox.critical(self, "Ошибка установки", str(exc))
             return
+        if not installed:
+            QMessageBox.warning(
+                self, "Установка", "В архиве не нашлось файлов .vpk."
+            )
+            return
+
+        names = "\n".join(item.file_name for item in installed[:8])
+        if len(installed) > 8:
+            names += f"\n…и ещё {len(installed) - 8}"
         QMessageBox.information(
             self,
             "Установка завершена",
-            f"Мод установлен: {installed.file_name}\n"
-            f"Папка: {installed.path.parent}",
+            f"Мод установлен ({len(installed)} файл(ов)):\n{names}\n\n"
+            f"Папка: {installed[0].path.parent}",
         )
         self._mark_installed(record.mod_id)
         self.installed_changed.emit()
@@ -348,6 +565,15 @@ class ModsPage(QWidget):
         for card in self._cards:
             if card.record.mod_id == mod_id:
                 card.set_installed(True)
+
+    def sync_installed_state(self) -> None:
+        """Обновляет кнопки «Установлен» после изменений на вкладке модов."""
+        installed_ids = {
+            mod.mod_id for mod in self._mods.list_installed()
+            if mod.mod_id is not None
+        }
+        for card in self._cards:
+            card.set_installed(card.record.mod_id in installed_ids)
 
     # ------------------------------------------- ссылки «в 1 клик» (mmdl://)
     def handle_mmdl_url(self, url: str) -> bool:
@@ -377,16 +603,32 @@ class ModsPage(QWidget):
             self._start_download(stub_record, stub_profile, stub_profile["files"][0])
             return True
 
-        self._pending_file_id = file_id
         stub_record = ModRecord(
             mod_id=mod_id, name=f"Мод {mod_id} (ссылка GameBanana)"
         )
-        self._profile_worker = ApiWorker(self._client.get_mod_profile, mod_id)
-        self._profile_worker.ok.connect(
-            lambda profile, rec=stub_record: self._on_profile(rec, profile)
-        )
-        self._profile_worker.err.connect(
-            lambda msg: QMessageBox.warning(self, "GameBanana", msg)
-        )
-        self._profile_worker.start()
+        if not self._request_profile(stub_record, file_id):
+            QMessageBox.information(
+                self,
+                "Подождите",
+                "Дождитесь завершения текущей операции и повторите ссылку.",
+            )
         return True
+
+    # ------------------------------------------------------------- остановка
+    def shutdown(self) -> None:
+        """Останавливает фоновые операции при выходе из приложения."""
+        if self._download_worker is not None:
+            self._download_worker.cancel()
+        for worker in (
+            self._loader,
+            self._search_worker,
+            self._profile_worker,
+            self._download_worker,
+        ):
+            if worker is None or not worker.isRunning():
+                continue
+            worker.wait(5000)
+            if worker.isRunning():
+                worker.terminate()
+                worker.wait(1000)
+        self._nam.clearAccessCache()

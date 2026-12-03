@@ -2,7 +2,7 @@
 """Страница «Установленные»: включение/отключение и удаление модов."""
 from __future__ import annotations
 
-from PyQt6.QtCore import Qt
+from PyQt6.QtCore import Qt, pyqtSignal
 from PyQt6.QtGui import QColor
 from PyQt6.QtWidgets import (
     QHBoxLayout,
@@ -16,6 +16,7 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
+from dlmm.core import steam
 from dlmm.core.mods import InstalledMod, ModError, ModManager
 from dlmm.core.system import open_in_explorer
 from dlmm.ui.theme import DIM, OK
@@ -26,6 +27,8 @@ _ROLE_MOD = Qt.ItemDataRole.UserRole
 
 class InstalledPage(QWidget):
     """Список .vpk в game/citadel/addons с действиями."""
+
+    changed = pyqtSignal()  # моды включили/отключили/удалили
 
     def __init__(self, settings, mods: ModManager, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -112,6 +115,11 @@ class InstalledPage(QWidget):
                 "Путь к игре не задан. Откройте «Настройки» и нажмите "
                 "«Найти автоматически» или укажите папку игры вручную."
             )
+        elif not steam.is_game_dir(self._settings.game_path):
+            self._hint_label.setText(
+                "Путь к игре не похож на Deadlock (нет game/citadel). "
+                "Проверьте папку на странице «Настройки»."
+            )
         elif not mods:
             self._hint_label.setText(
                 "Моды не установлены. Откройте «Каталог модов» и нажмите "
@@ -149,6 +157,7 @@ class InstalledPage(QWidget):
         except ModError as exc:
             QMessageBox.warning(self, "Не удалось переключить мод", str(exc))
         self.refresh()
+        self.changed.emit()
 
     def _delete_selected(self) -> None:
         mod = self._selected()
@@ -167,6 +176,7 @@ class InstalledPage(QWidget):
         except ModError as exc:
             QMessageBox.warning(self, "Не удалось удалить", str(exc))
         self.refresh()
+        self.changed.emit()
 
     def _open_folder(self) -> None:
         addons = self._mods.addons_dir
