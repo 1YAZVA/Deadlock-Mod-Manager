@@ -53,6 +53,22 @@ class InstalledPage(QWidget):
         head.addWidget(refresh_btn)
         root.addLayout(head)
 
+        # Предупреждение: после обновления игры Steam заменяет gameinfo.gi,
+        # и моды перестают загружаться. Показываем это прямо на странице.
+        self._fix_bar = QWidget()
+        fix_layout = QHBoxLayout(self._fix_bar)
+        fix_layout.setContentsMargins(0, 0, 0, 0)
+        self._fix_label = QLabel()
+        self._fix_label.setObjectName("warn")
+        self._fix_label.setWordWrap(True)
+        fix_btn = QPushButton("Исправить")
+        fix_btn.setObjectName("gold")
+        fix_btn.clicked.connect(self._fix_search_path)
+        fix_layout.addWidget(self._fix_label, 1)
+        fix_layout.addWidget(fix_btn)
+        self._fix_bar.setVisible(False)
+        root.addWidget(self._fix_bar)
+
         toolbar = QHBoxLayout()
         self._toggle_btn = QPushButton("Отключить")
         self._toggle_btn.setEnabled(False)
@@ -110,6 +126,13 @@ class InstalledPage(QWidget):
             self._table.setItem(row, 3, status_item)
 
         self._count_label.setText(f"Всего: {len(mods)}")
+        needs_fix = bool(mods) and self._mods.mods_search_path_enabled() is False
+        self._fix_bar.setVisible(needs_fix)
+        if needs_fix:
+            self._fix_label.setText(
+                "Игра не видит папку addons: в gameinfo.gi пропала строка "
+                "Game citadel/addons (так бывает после обновления Deadlock)."
+            )
         if not self._settings.game_path:
             self._hint_label.setText(
                 "Путь к игре не задан. Откройте «Настройки» и нажмите "
@@ -177,6 +200,26 @@ class InstalledPage(QWidget):
             QMessageBox.warning(self, "Не удалось удалить", str(exc))
         self.refresh()
         self.changed.emit()
+
+    def _fix_search_path(self) -> None:
+        """Дописывает citadel/addons в gameinfo.gi по кнопке."""
+        try:
+            changed = self._mods.ensure_mods_search_path()
+        except ModError as exc:
+            QMessageBox.warning(self, "gameinfo.gi", str(exc))
+            return
+        if changed:
+            QMessageBox.information(
+                self,
+                "Готово",
+                "В gameinfo.gi добавлена строка Game citadel/addons.\n"
+                "Теперь игра будет загружать моды из папки addons.",
+            )
+        else:
+            QMessageBox.information(
+                self, "Готово", "Загрузка папки addons уже включена."
+            )
+        self.refresh()
 
     def _open_folder(self) -> None:
         addons = self._mods.addons_dir

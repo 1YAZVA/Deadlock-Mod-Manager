@@ -550,11 +550,22 @@ class ModsPage(QWidget):
         names = "\n".join(item.file_name for item in installed[:8])
         if len(installed) > 8:
             names += f"\n…и ещё {len(installed) - 8}"
+        # Steam заменяет gameinfo.gi при обновлениях — без строки
+        # citadel/addons установленный мод просто не загрузится.
+        try:
+            fixed = self._mods.ensure_mods_search_path()
+        except ModError as exc:
+            search_note = f"\n\n⚠ Не удалось включить addons в gameinfo.gi:\n{exc}"
+        else:
+            search_note = (
+                "\n\nВ gameinfo.gi добавлена строка Game citadel/addons."
+                if fixed else ""
+            )
         QMessageBox.information(
             self,
             "Установка завершена",
             f"Мод установлен ({len(installed)} файл(ов)):\n{names}\n\n"
-            f"Папка: {installed[0].path.parent}",
+            f"Папка: {installed[0].path.parent}{search_note}",
         )
         self._mark_installed(record.mod_id)
         self.installed_changed.emit()

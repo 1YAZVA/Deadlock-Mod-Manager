@@ -268,6 +268,23 @@ class MainWindow(QMainWindow):
             )
             if answer != QMessageBox.StandardButton.Yes:
                 return
+        else:
+            # После обновления Deadlock Steam заменяет gameinfo.gi, и игра
+            # перестаёт читать addons. Восстанавливаем строку перед запуском.
+            try:
+                fixed = self._mods.ensure_mods_search_path()
+            except ModError as exc:
+                QMessageBox.critical(
+                    self,
+                    "Загрузка модов",
+                    "Не удалось включить папку addons в gameinfo.gi.\n\n"
+                    f"{exc}",
+                )
+                return
+            if fixed:
+                self._flash_status(
+                    "gameinfo.gi обновлён — игра снова видит моды", 8000
+                )
         if not steam.launch_game():
             QMessageBox.critical(
                 self,

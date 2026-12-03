@@ -31,7 +31,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from dlmm.config import ADDONS_SUBPATH, installed_db_path
-from dlmm.core import steam
+from dlmm.core import gameinfo, steam
 
 VANILLA_BACKUP_NAME = "addons_vanilla_backup"
 DISABLED_SUFFIX = ".off"
@@ -198,6 +198,30 @@ class ModManager:
             except OSError as exc:
                 raise ModError(f"Не удалось создать {addons}: {exc}") from exc
         return addons
+
+    # ------------------------------------------------------- gameinfo.gi
+    @property
+    def gameinfo_path(self) -> Path | None:
+        return gameinfo.gameinfo_path(self.game_path)
+
+    def mods_search_path_enabled(self) -> bool | None:
+        """Включена ли папка addons в SearchPaths (None — файла нет)."""
+        try:
+            return gameinfo.addons_path_present(self.game_path)
+        except gameinfo.GameInfoError:
+            return False
+
+    def ensure_mods_search_path(self) -> bool:
+        """Включает загрузку addons в gameinfo.gi. True — файл изменён.
+
+        Steam заменяет gameinfo.gi при обновлении игры, и моды перестают
+        загружаться без ошибок. Вызываем перед запуском игры и после
+        установки мода.
+        """
+        try:
+            return gameinfo.ensure_addons_path(self.game_path)
+        except gameinfo.GameInfoError as exc:
+            raise ModError(str(exc)) from exc
 
     # --------------------------------------------------------- база модов
     def _load_db(self) -> dict:

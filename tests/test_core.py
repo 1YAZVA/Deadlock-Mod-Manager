@@ -323,5 +323,88 @@ class SteamPathTests(AppDataMixin):
         self.assertEqual(normalize_game_dir(inner), root)
 
 
+class GameInfoTests(AppDataMixin):
+    """gameinfo.gi: включение папки addons после обновлений игры."""
+
+    VANILLA = (
+        "FileSystem\n"
+        "{\n"
+        "\t\tSearchPaths\n"
+        "\t\t{\n"
+        "\t\t\t// language comment\n"
+        "\t\t\tGame_UILanguage\t\tcitadel_*LANGUAGE*\n"
+        "\t\t\tGame_LowViolence\tcitadel_lv\n"
+        "\t\t\tGame\t\t\t\tcitadel\n"
+        "\t\t\tGame\t\t\t\tcore\n"
+        "\t\t}\n"
+        "}\n"
+    )
+
+    def make_gameinfo(self, text: str, newline: str = "\n") -> Path:
+        settings = self.make_game()
+        path = Path(settings.game_path) / "game" / "citadel" / "gameinfo.gi"
+        path.write_text(text.replace("\n", newline), encoding="utf-8", newline="")
+        return path
+
+    def test_adds_addons_and_mod_write_lines(self) -> None:
+        from dlmm.core import gameinfo
+
+        path = self.make_gameinfo(self.VANILLA)
+        game = path.parent.parent.parent
+        self.assertIs(gameinfo.addons_path_present(game), False)
+
+        self.assertTrue(gameinfo.ensure_addons_path(game))
+        text = path.read_text(encoding="utf-8")
+        lines = [line.strip() for line in text.splitlines()]
+        addons = lines.index("Game\t\t\t\tcitadel/addons")
+        citadel = lines.index("Game\t\t\t\tcitadel")
+        core = lines.index("Game\t\t\t\tcore")
+        self.assertLess(addons, citadel)
+        self.assertLess(citadel, core)
+        self.assertIn("Mod\t\t\t\tcitadel", lines)
+        self.assertIn("Write\t\t\t\tcitadel", lines)
+        self.assertIn("Mod\t\t\t\tcore", lines)
+        self.assertIn("Write\t\t\t\tcore", lines)
+        # Комментарий и исходные строки не потерялись.
+        self.assertIn("// language comment", text)
+        self.assertIs(gameinfo.addons_path_present(game), True)
+        # Идемпотентность: повторный вызов ничего не пишет.
+        self.assertFalse(gameinfo.ensure_addons_path(game))
+
+    def test_preserves_crlf_and_makes_backup(self) -> None:
+        from dlmm.core import gameinfo
+
+        path = self.make_gameinfo(self.VANILLA, newline="\r\n")
+        game = path.parent.parent.parent
+        gameinfo.ensure_addons_path(game)
+        data = path.read_bytes()
+        self.assertIn(b"citadel/addons", data)
+        self.assertNotIn(b"\n", data.replace(b"\r\n", b""))
+        self.assertTrue(path.with_name(path.name + ".dlmm.bak").exists())
+
+    def test_missing_search_paths_raises(self) -> None:
+        from dlmm.core import gameinfo
+
+        path = self.make_gameinfo("FileSystem\n{\n}\n")
+        game = path.parent.parent.parent
+        with self.assertRaises(gameinfo.GameInfoError):
+            gameinfo.ensure_addons_path(game)
+
+    def test_missing_gameinfo_returns_none(self) -> None:
+        from dlmm.core import gameinfo
+
+        settings = self.make_game()
+        self.assertIsNone(gameinfo.addons_path_present(settings.game_path))
+
+    def test_mod_manager_wrapper(self) -> None:
+        settings = self.make_game()
+        path = Path(settings.game_path) / "game" / "citadel" / "gameinfo.gi"
+        path.write_text(self.VANILLA, encoding="utf-8")
+        manager = ModManager(settings)
+        self.assertFalse(manager.mods_search_path_enabled())
+        self.assertTrue(manager.ensure_mods_search_path())
+        self.assertTrue(manager.mods_search_path_enabled())
+
+
 if __name__ == "__main__":
     unittest.main()

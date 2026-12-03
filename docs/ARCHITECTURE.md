@@ -20,6 +20,7 @@ flowchart LR
     subgraph CORE[dlmm.core]
         ST[steam.py<br/>реестр, запуск]
         MOD[mods.py<br/>.vpk, Vanilla]
+        GI[gameinfo.py<br/>SearchPaths]
         SYS[system.py<br/>автозапуск, протокол]
     end
 
@@ -35,6 +36,7 @@ flowchart LR
     SP --> CFG
     GB --> FS
     MOD --> FS
+    MOD --> GI
     MW --> ST
     TR --> MW
 ```
@@ -54,6 +56,7 @@ flowchart LR
 | `dlmm/api/gamebanana.py` | HTTP-клиент apiv11: лента, профиль мода, стриминговое скачивание с прогрессом/отменой; парсер ссылок `mmdl` |
 | `dlmm/core/steam.py` | `SteamPath` из реестра, библиотеки из `libraryfolders.vdf`, поиск `Citadel`, `steam://rungameid/1422450`, опрос процесса игры (psutil) |
 | `dlmm/core/mods.py` | установка `.vpk` и архивов (`.zip`, `.rar`, `.7z`), многотомные VPK, включение/отключение (`.vpk.off`), **Vanilla** (переименование папки addons), база метаданных |
+| `dlmm/core/gameinfo.py` | правка `game/citadel/gameinfo.gi`: добавляет `Game citadel/addons` и `Mod`/`Write` в блок `SearchPaths`, не трогая остальной файл; резервная копия `.dlmm.bak` |
 | `dlmm/core/system.py` | автозапуск с Windows (HKCU Run), регистрация/удаление протокола `deadlock-mod-manager://`, открытие папок/ссылок |
 | `dlmm/ui/main_window.py` | окно: сайдбар (логотип, навигация, кнопки игры), страницы, Vanilla-вотчер, перехват закрытия окна |
 | `dlmm/ui/tray.py` | иконка трея + контекстное меню + всплывающие сообщения |
@@ -76,10 +79,20 @@ ModCard.клик → ModsPage._on_install_clicked(record)
         прогресс → DownloadDialog         # процент, МБ, скорость, «Отмена»
   → ModManager.install_download()           # .vpk напрямую или распаковка архива
   → game/citadel/addons/                    # копирование .vpk (+ части многотомных)
+  → ModManager.ensure_mods_search_path()    # Game citadel/addons в gameinfo.gi
   → installed.json += метаданные          # mod_id, автор, file_id, дата
   → карточка «Установлен» + сигнал installed_changed
   → (настройка) steam://rungameid/1422450 # запуск игры после установки
 ```
+
+### 1a. Почему моды перестают работать после обновления
+
+Steam заменяет `game/citadel/gameinfo.gi` при обновлениях Deadlock и при
+проверке целостности. В новом файле нет строки `Game citadel/addons`, поэтому
+игра просто не монтирует папку `addons` — без ошибок и крашей. Менеджер
+проверяет `SearchPaths` при установке мода, перед «Играть с модами» и на
+странице «Установленные» (плашка с кнопкой «Исправить»). Правка идемпотентна
+и не меняет другие секции `gameinfo.gi`.
 
 ### 2. Режим Vanilla (запуск без модов)
 
