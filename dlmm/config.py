@@ -97,6 +97,7 @@ class Settings:
     autostart: bool = False                      # автозапуск с Windows
     launch_after_install: bool = False           # запускать игру после установки мода
     vanilla_watch_timeout: int = 180             # сколько секунд ждать запуск игры (Vanilla)
+    check_updates: bool = True                   # проверять обновления при запуске
 
     # Каталог
     per_page: int = 24                           # записей GameBanana на страницу
@@ -134,6 +135,7 @@ class Settings:
         self.minimize_to_tray = _as_bool(self.minimize_to_tray, True)
         self.autostart = _as_bool(self.autostart, False)
         self.launch_after_install = _as_bool(self.launch_after_install, False)
+        self.check_updates = _as_bool(self.check_updates, True)
         self.vanilla_watch_timeout = _as_int(
             self.vanilla_watch_timeout, 180, 30, 3600
         )

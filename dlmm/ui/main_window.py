@@ -2,6 +2,9 @@
 """Главное окно: боковая панель, навигация, кнопки запуска игры, Vanilla-логика."""
 from __future__ import annotations
 
+import logging
+from pathlib import Path
+
 from PyQt6.QtCore import QPointF, QRectF, Qt, QTimer
 from PyQt6.QtGui import QColor, QIcon, QPainter, QPen, QPixmap
 from PyQt6.QtWidgets import (
@@ -21,12 +24,21 @@ from dlmm.api.gamebanana import parse_mmdl_url
 from dlmm.config import Settings
 from dlmm.core import steam
 from dlmm.core.mods import ModError, ModManager
+from dlmm.core.updater import (
+    UpdateError,
+    UpdateInfo,
+    check_for_update,
+    launch_installer_and_restart,
+)
 from dlmm.paths import asset
 from dlmm.ui.installed_page import InstalledPage
 from dlmm.ui.mods_page import ModsPage
 from dlmm.ui.settings_page import SettingsPage
 from dlmm.ui.theme import ACCENT, gold_glow
-from dlmm.ui.workers import GameSessionWatcher
+from dlmm.ui.update_banner import UpdateBanner
+from dlmm.ui.workers import ApiWorker, GameSessionWatcher
+
+logger = logging.getLogger("dlmm")
 
 
 def _default_logo(size: int = 44) -> QPixmap:
@@ -76,6 +88,8 @@ class MainWindow(QMainWindow):
         self._force_quit = False
         self._tray_hint_shown = False
         self._vanilla_watcher: GameSessionWatcher | None = None
+        self._update_check_worker: ApiWorker | None = None
+        self._update_info: UpdateInfo | None = None
 
         self.setWindowTitle("Deadlock Mod Manager")
         self.resize(*settings.window_size)
@@ -101,11 +115,22 @@ class MainWindow(QMainWindow):
         self._stack.addWidget(self._mods_page)
         self._stack.addWidget(self._installed_page)
         self._stack.addWidget(self._settings_page)
-        layout.addWidget(self._stack, 1)
+
+        content = QWidget()
+        content_layout = QVBoxLayout(content)
+        content_layout.setContentsMargins(0, 0, 0, 0)
+        content_layout.setSpacing(0)
+        self._update_banner = UpdateBanner()
+        self._update_banner.install_ready.connect(self._install_update)
+        content_layout.addWidget(self._update_banner)
+        content_layout.addWidget(self._stack, 1)
+        layout.addWidget(content, 1)
         self.setCentralWidget(central)
 
         self._update_status()
         self._switch_page(0)
+        # Проверка обновлений не должна задерживать первый показ каталога.
+        QTimer.singleShot(2500, self._check_updates)
 
     def _update_status(self) -> None:
         """Постоянная строка состояния: где лежат моды и источники данных."""
@@ -130,6 +155,47 @@ class MainWindow(QMainWindow):
         # Не затираем более новое сообщение, показанное после нас.
         if not self.statusBar().currentMessage():
             self._update_status()
+
+    # ------------------------------------------------------------ обновления
+    def _check_updates(self) -> None:
+        """Фоновая проверка GitHub Releases (не блокирует интерфейс)."""
+        if self._force_quit or not self._settings.check_updates:
+            return
+        if self._update_check_worker is not None and self._update_check_worker.isRunning():
+            return
+        worker = ApiWorker(check_for_update, __version__, parent=self)
+        self._update_check_worker = worker
+        worker.ok.connect(self._on_update_checked)
+        worker.err.connect(self._on_update_error)
+        worker.finished.connect(self._on_update_check_finished)
+        worker.start()
+
+    def _on_update_checked(self, info) -> None:
+        if isinstance(info, UpdateInfo):
+            self._update_info = info
+            self._update_banner.show_update(info)
+
+    def _on_update_error(self, message: str) -> None:
+        # Нет сети/GitHub недоступен — это не ошибка для пользователя:
+        # каталог и установка модов должны работать и без проверки обновлений.
+        logger.info("Проверка обновлений: %s", message)
+
+    def _on_update_check_finished(self) -> None:
+        if self._update_check_worker is not None:
+            self._update_check_worker.deleteLater()
+            self._update_check_worker = None
+
+    def _install_update(self, installer_path) -> None:
+        """Запускает тихую установку и перезапуск после скачивания."""
+        try:
+            launch_installer_and_restart(Path(installer_path))
+        except UpdateError as exc:
+            QMessageBox.critical(self, "Обновление", str(exc))
+            return
+        self._flash_status("Установка обновления — приложение перезапустится…", 8000)
+        self._update_banner.shutdown()
+        self.shutdown_cleanup()
+        QApplication.quit()
 
     # ------------------------------------------------------------ сайдбар
     def _build_sidebar(self) -> QWidget:
@@ -455,9 +521,17 @@ class MainWindow(QMainWindow):
         if self._vanilla_watcher is not None and self._vanilla_watcher.isRunning():
             self._vanilla_watcher.stop()
             self._vanilla_watcher.wait(3000)
+        update_worker = self._update_check_worker
+        if update_worker is not None and update_worker.isRunning():
+            # Не даём QThread уничтожиться во время сетевого запроса.
+            update_worker.wait(3000)
+            if update_worker.isRunning():
+                update_worker.terminate()
+                update_worker.wait(1000)
         try:
             self._mods_page.shutdown()
             self._settings_page.shutdown()
+            self._update_banner.shutdown()
         except Exception:  # noqa: BLE001 — при выходе не роняем приложение
             pass
         try:

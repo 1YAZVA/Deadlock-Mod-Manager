@@ -90,6 +90,12 @@ class SettingsPage(QWidget):
         self._autostart_check.setChecked(settings.autostart)
         self._launch_check = QCheckBox("Запускать игру после установки мода")
         self._launch_check.setChecked(settings.launch_after_install)
+        self._updates_check = QCheckBox("Проверять обновления при запуске")
+        self._updates_check.setChecked(settings.check_updates)
+        self._updates_check.setToolTip(
+            "При выходе новой версии вверху приложения появится кнопка "
+            "«Обновить» — она скачает и установит обновление сама"
+        )
         self._protocol_check = QCheckBox(
             "Открывать ссылки deadlock-mod-manager:// (кнопка «Mod installer» на GameBanana)"
         )
@@ -103,6 +109,7 @@ class SettingsPage(QWidget):
         form.addRow(self._tray_check)
         form.addRow(self._autostart_check)
         form.addRow(self._launch_check)
+        form.addRow(self._updates_check)
         form.addRow(self._protocol_check)
 
         self._timeout_spin = QSpinBox()
@@ -219,6 +226,7 @@ class SettingsPage(QWidget):
         self._tray_check.setChecked(s.minimize_to_tray)
         self._autostart_check.setChecked(s.autostart)
         self._launch_check.setChecked(s.launch_after_install)
+        self._updates_check.setChecked(s.check_updates)
         self._timeout_spin.setValue(int(s.vanilla_watch_timeout))
         self._protocol_initial = is_protocol_handler_registered()
         self._protocol_check.setChecked(self._protocol_initial)
@@ -250,6 +258,7 @@ class SettingsPage(QWidget):
         s.minimize_to_tray = self._tray_check.isChecked()
         s.autostart = self._autostart_check.isChecked()
         s.launch_after_install = self._launch_check.isChecked()
+        s.check_updates = self._updates_check.isChecked()
         s.vanilla_watch_timeout = self._timeout_spin.value()
 
         protocol_enabled = self._protocol_check.isChecked()

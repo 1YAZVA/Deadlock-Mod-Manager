@@ -280,6 +280,7 @@ class SettingsTests(AppDataMixin):
                     "vanilla_watch_timeout": -5,
                     "window_size": "broken",
                     "minimize_to_tray": "yes",
+                    "check_updates": "yes",
                     "game_path": 123,
                 }
             ),
@@ -290,6 +291,7 @@ class SettingsTests(AppDataMixin):
         self.assertEqual(settings.vanilla_watch_timeout, 30)
         self.assertEqual(settings.window_size, [1180, 760])
         self.assertTrue(settings.minimize_to_tray)
+        self.assertTrue(settings.check_updates)
         self.assertEqual(settings.game_path, "")
 
     def test_roundtrip(self) -> None:
@@ -297,11 +299,13 @@ class SettingsTests(AppDataMixin):
         settings.game_path = "C:/Games/Citadel"
         settings.per_page = 7
         settings.window_size = [1200, 800]
+        settings.check_updates = False
         settings.save()
         loaded = Settings.load()
         self.assertEqual(loaded.game_path, "C:/Games/Citadel")
         self.assertEqual(loaded.per_page, 7)
         self.assertEqual(loaded.window_size, [1200, 800])
+        self.assertFalse(loaded.check_updates)
 
 
 class SteamPathTests(AppDataMixin):

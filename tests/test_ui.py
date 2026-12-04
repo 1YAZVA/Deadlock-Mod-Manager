@@ -44,6 +44,9 @@ class SingleInstanceTests(unittest.TestCase):
                 return
             sockets.append(socket)
             socket.readyRead.connect(lambda: received.append(bytes(socket.readAll())))
+            # Данные могли прийти до подключения обработчика readyRead.
+            if socket.bytesAvailable():
+                received.append(bytes(socket.readAll()))
             socket.disconnected.connect(self.app.quit)
 
         self.server.newConnection.connect(on_connection)

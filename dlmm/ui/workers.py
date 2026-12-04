@@ -7,6 +7,7 @@ from pathlib import Path
 from PyQt6.QtCore import QThread, pyqtSignal
 
 from dlmm.core import steam
+from dlmm.core.updater import download_update
 
 
 class ApiWorker(QThread):
@@ -136,6 +137,42 @@ class DownloadWorker(QThread):
             self.done.emit(path)
         except Exception as exc:  # noqa: BLE001
             self.err.emit(str(exc))
+
+
+class UpdateDownloadWorker(QThread):
+    """Скачивает установщик обновления с GitHub Releases."""
+
+    progress = pyqtSignal(int, int)  # done, total
+    done = pyqtSignal(object)        # Path
+    err = pyqtSignal(str)
+
+    def __init__(self, info, dest: Path, parent=None) -> None:
+        super().__init__(parent)
+        self._info = info
+        self._dest = Path(dest)
+        self._cancelled = False
+
+    @property
+    def was_cancelled(self) -> bool:
+        return self._cancelled
+
+    def cancel(self) -> None:
+        self._cancelled = True
+
+    def run(self) -> None:
+        try:
+            path = download_update(
+                self._info,
+                self._dest,
+                progress_cb=lambda done, total: self.progress.emit(done, total),
+                cancel_cb=lambda: self._cancelled,
+            )
+        except Exception as exc:  # noqa: BLE001 — текст ошибки показываем в баннере
+            if not self._cancelled:
+                self.err.emit(str(exc))
+            return
+        if not self._cancelled:
+            self.done.emit(path)
 
 
 class GameSessionWatcher(QThread):

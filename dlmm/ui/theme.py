@@ -106,6 +106,17 @@ QPushButton#navBig { text-align: center; padding: 12px; font-size: 14px;
 
 QFrame#filterPanel, QWidget#filterPanel {
     background: {CARD}; border: 1px solid {BORDER}; border-radius: 12px; }
+QFrame#updateBanner, QWidget#updateBanner {
+    background: qlineargradient(x1:0, y1:0, x2:1, y2:0,
+        stop:0 rgba(200, 169, 106, 0.16), stop:1 rgba(200, 169, 106, 0.05));
+    border: 1px solid rgba(200, 169, 106, 0.45); border-radius: 10px; }
+QLabel#updateTitle { color: {ACCENT_PALE}; font-size: 14px; font-weight: 700; }
+QProgressBar#updateProgress { background: {BG}; border: 1px solid {BORDER};
+    border-radius: 6px; height: 14px; text-align: center; color: {TEXT};
+    font-size: 10px; }
+QProgressBar#updateProgress::chunk {
+    background: qlineargradient(x1:0, y1:0, x2:1, y2:0,
+        stop:0 {ACCENT_LIGHT}, stop:1 {ACCENT_DARK}); border-radius: 5px; }
 QPushButton#tab { background: transparent; border: none;
     border-bottom: 2px solid transparent; border-radius: 0;
     padding: 7px 4px 6px 4px; color: {DIM}; font-size: 13px; }

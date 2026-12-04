@@ -598,7 +598,11 @@ class ModsPage(QWidget):
             if record.mod_id in known_ids:
                 continue
             known_ids.add(record.mod_id)
-            card = ModCard(record, installed=record.mod_id in installed_ids)
+            card = ModCard(
+                record,
+                installed=record.mod_id in installed_ids,
+                parent=self._grid_holder,
+            )
             card.install_requested.connect(self._on_install_clicked)
             self._cards.append(card)
             if record.preview_url:
@@ -691,13 +695,17 @@ class ModsPage(QWidget):
         cards = self._visible_cards()
         cols = self._columns()
         for i, card in enumerate(cards):
-            card.show()
+            # Сначала добавляем в layout (виджет получает родителя), и только
+            # потом показываем. Иначе карточка без родителя на миг становится
+            # отдельным окном Windows — при смене фильтра/обновлении каталога
+            # поверх интерфейса мелькало маленькое пустое окно.
             grid.addWidget(
                 card,
                 i // cols,
                 i % cols,
                 Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop,
             )
+            card.show()
         rows = (len(cards) + cols - 1) // cols
         grid.setColumnStretch(cols, 1)
         grid.setRowStretch(rows, 1)
