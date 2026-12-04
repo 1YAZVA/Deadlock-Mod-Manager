@@ -62,6 +62,15 @@ class DownloadCancelled(RuntimeError):
     """Загрузка отменена пользователем."""
 
 
+@dataclass(frozen=True)
+class CatalogCategory:
+    """Категория/подкатегория каталога GameBanana (id, имя, число модов)."""
+
+    cat_id: int
+    name: str
+    count: int = 0
+
+
 @dataclass
 class ModRecord:
     """Запись каталога (карточка мода)."""
@@ -75,6 +84,7 @@ class ModRecord:
     version: str = ""
     likes: int = 0
     views: int = 0
+    comments: int = 0
     date_added: int = 0
     date_modified: int = 0
     profile_url: str = ""
@@ -176,7 +186,8 @@ class GameBananaClient:
         return session
 
     # ------------------------------------------------------------ транспорт
-    def _get_json(self, path: str, params: dict | None = None) -> dict:
+    def _get_data(self, path: str, params: dict | None = None):
+        """GET-запрос к API; возвращает разобранный JSON (dict или list)."""
         url = f"{self.base_url}{path}"
         try:
             resp = self._session.get(url, params=params, timeout=self._timeout)
@@ -188,25 +199,20 @@ class GameBananaClient:
             data = resp.json()
         except ValueError as exc:
             raise GameBananaError("Некорректный JSON в ответе GameBanana") from exc
-        if not isinstance(data, dict):
-            raise GameBananaError("Неожиданный формат ответа GameBanana")
-        if data.get("_sErrorCode"):
+        if isinstance(data, dict) and data.get("_sErrorCode"):
             message = data.get("_sErrorMessage") or data["_sErrorCode"]
             raise GameBananaError(f"GameBanana: {message}")
         return data
 
-    # -------------------------------------------------------------- каталог
-    def get_feed_page(self, page: int = 1, per_page: int = 15) -> tuple[list[ModRecord], int]:
-        """Страница ленты модов игры -> (записи Mod, всего записей)."""
-        data = self._get_json(
-            f"/Game/{self.game_id}/Subfeed",
-            {
-                "_isValidateDate": "true",
-                "_csvSubfeedTypes": "mod",
-                "_nPer": max(1, min(int(per_page), 15)),
-                "_nPage": max(1, int(page)),
-            },
-        )
+    def _get_json(self, path: str, params: dict | None = None) -> dict:
+        data = self._get_data(path, params)
+        if not isinstance(data, dict):
+            raise GameBananaError("Неожиданный формат ответа GameBanana")
+        return data
+
+    def _get_page(self, path: str, params: dict) -> tuple[list[ModRecord], int]:
+        """Страница Mod/Index -> (записи Mod, всего записей)."""
+        data = self._get_json(path, params)
         meta = data.get("_aMetadata") or {}
         total = int(meta.get("_nRecordCount") or 0)
         records: list[ModRecord] = []
@@ -219,6 +225,91 @@ class GameBananaClient:
                 records.append(record)
         return records, total
 
+    # -------------------------------------------------------------- каталог
+    def get_feed_page(self, page: int = 1, per_page: int = 15) -> tuple[list[ModRecord], int]:
+        """Страница ленты модов игры -> (записи Mod, всего записей)."""
+        return self._get_page(
+            f"/Game/{self.game_id}/Subfeed",
+            {
+                "_isValidateDate": "true",
+                "_csvSubfeedTypes": "mod",
+                "_nPer": max(1, min(int(per_page), 15)),
+                "_nPage": max(1, int(page)),
+            },
+        )
+
+    def list_mods(
+        self,
+        page: int = 1,
+        per_page: int = 24,
+        sort: str = "Generic_MostLiked",
+        category_id: int | None = None,
+    ) -> tuple[list[ModRecord], int]:
+        """Каталог с серверными фильтрами: сортировка, категория/герой.
+
+        В отличие от ленты Subfeed, Mod/Index отдаёт только моды и умеет
+        сортировать по лайкам/дате/обновлению. Категория героя (например,
+        Seven) — это тоже строка категории, поэтому передаётся тем же фильтром.
+        """
+        params: dict = {
+            "_nPerpage": max(1, min(int(per_page), 48)),
+            "_nPage": max(1, int(page)),
+            "_aFilters[Generic_Game]": self.game_id,
+            "_sSort": (sort or "Generic_MostLiked"),
+        }
+        if category_id:
+            params["_aFilters[Generic_Category]"] = int(category_id)
+        return self._get_page("/Mod/Index", params)
+
+    def get_categories(self) -> list[CatalogCategory]:
+        """Корневые категории Deadlock с количеством модов."""
+        data = self._get_json(f"/Game/{self.game_id}/ProfilePage")
+        result: list[CatalogCategory] = []
+        for raw in data.get("_aModRootCategories") or []:
+            if not isinstance(raw, dict):
+                continue
+            try:
+                cat_id = int(raw.get("_idRow"))
+            except (TypeError, ValueError):
+                continue
+            result.append(
+                CatalogCategory(
+                    cat_id=cat_id,
+                    name=str(raw.get("_sName") or ""),
+                    count=int(raw.get("_nItemCount") or 0),
+                )
+            )
+        return result
+
+    def get_subcategories(self, category_id: int) -> list[CatalogCategory]:
+        """Подкатегории (для «Скинов» — герои) с количеством модов."""
+        data = self._get_data(
+            f"/ModCategory/{int(category_id)}/SubCategories",
+            {"_idGameRow": self.game_id, "_sSort": "a_to_z", "_bShowEmpty": "true"},
+        )
+        if not isinstance(data, list):
+            raise GameBananaError("Неожиданный формат подкатегорий GameBanana")
+        result: list[CatalogCategory] = []
+        for raw in data:
+            if not isinstance(raw, dict):
+                continue
+            name = str(raw.get("_sName") or "").strip()
+            url = str(raw.get("_sUrl") or "").rstrip("/")
+            try:
+                cat_id = int(url.rsplit("/", 1)[-1])
+            except (TypeError, ValueError):
+                continue
+            if not name:
+                continue
+            result.append(
+                CatalogCategory(
+                    cat_id=cat_id,
+                    name=name,
+                    count=int(raw.get("_nItemCount") or 0),
+                )
+            )
+        return result
+
     def search_mods(
         self, query: str, page: int = 1, per_page: int = 15
     ) -> tuple[list[ModRecord], int]:
@@ -226,7 +317,7 @@ class GameBananaClient:
         query = (query or "").strip()
         if not query:
             return [], 0
-        data = self._get_json(
+        return self._get_page(
             "/Util/Search/Results",
             {
                 "_sSearchString": query,
@@ -236,16 +327,6 @@ class GameBananaClient:
                 "_nPage": max(1, int(page)),
             },
         )
-        meta = data.get("_aMetadata") or {}
-        total = int(meta.get("_nRecordCount") or 0)
-        records: list[ModRecord] = []
-        for raw in data.get("_aRecords") or []:
-            if not isinstance(raw, dict):
-                continue
-            record = self._parse_record(raw)
-            if record and record.model.casefold() == "mod":
-                records.append(record)
-        return records, total
 
     def _parse_record(self, raw: dict) -> ModRecord | None:
         try:
@@ -265,8 +346,9 @@ class GameBananaClient:
             version=str(raw.get("_sVersion") or ""),
             likes=int(raw.get("_nLikeCount") or 0),
             views=int(raw.get("_nViewCount") or 0),
+            comments=int(raw.get("_nPostCount") or 0),
             date_added=int(raw.get("_tsDateAdded") or 0),
-            date_modified=int(raw.get("_tsDateModified") or 0),
+            date_modified=int(raw.get("_tsDateModified") or raw.get("_tsDateUpdated") or 0),
             profile_url=str(raw.get("_sProfileUrl") or ""),
             preview_url=first_image_url(raw.get("_aPreviewMedia")),
             tags=tuple(str(t) for t in (raw.get("_aTags") or ())),

@@ -28,40 +28,44 @@ class ApiWorker(QThread):
 
 
 class CatalogLoader(QThread):
-    """Загружает страницу ленты GameBanana (до 4 страниц за раз, пока не наберёт моды).
+    """Загружает страницу каталога GameBanana с серверными фильтрами.
 
-    Лента GameBanana содержит смесь Mod/WiP и отдаёт фиксированные 15 записей
-    на страницу, поэтому за один запрос может прийти мало карточек.
+    Mod/Index (в отличие от ленты Subfeed) отдаёт только моды, поддерживает
+    сортировку и фильтр по категории/герою.
     """
 
     got = pyqtSignal(list, int, int)  # records, следующая_страница, всего
     err = pyqtSignal(str)
 
-    def __init__(self, client, page: int, per_page: int = 15, max_pages: int = 4, parent=None) -> None:
+    def __init__(
+        self,
+        client,
+        page: int,
+        per_page: int = 24,
+        sort: str = "Generic_MostLiked",
+        category_id: int | None = None,
+        parent=None,
+    ) -> None:
         super().__init__(parent)
         self._client = client
         self._page = page
         self._per_page = per_page
-        self._max_pages = max_pages
+        self._sort = sort
+        self._category_id = category_id
 
     def run(self) -> None:
-        collected: list = []
-        page = self._page
-        total = 0
         try:
-            for _ in range(self._max_pages):
-                if self.isInterruptionRequested():
-                    return
-                records, total = self._client.get_feed_page(page, self._per_page)
-                collected.extend(records)
-                page += 1
-                if collected:
-                    break
+            records, total = self._client.list_mods(
+                self._page,
+                self._per_page,
+                sort=self._sort,
+                category_id=self._category_id,
+            )
         except Exception as exc:  # noqa: BLE001
             self.err.emit(str(exc))
             return
         if not self.isInterruptionRequested():
-            self.got.emit(collected, page, total)
+            self.got.emit(records, self._page + 1, total)
 
 
 class SearchLoader(QThread):

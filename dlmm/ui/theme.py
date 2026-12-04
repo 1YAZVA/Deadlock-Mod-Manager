@@ -104,6 +104,28 @@ QPushButton#nav:checked { color: {ACCENT}; background: rgba(200, 169, 106, 0.14)
 QPushButton#navBig { text-align: center; padding: 12px; font-size: 14px;
                      border-radius: 10px; }
 
+QFrame#filterPanel, QWidget#filterPanel {
+    background: {CARD}; border: 1px solid {BORDER}; border-radius: 12px; }
+QPushButton#tab { background: transparent; border: none;
+    border-bottom: 2px solid transparent; border-radius: 0;
+    padding: 7px 4px 6px 4px; color: {DIM}; font-size: 13px; }
+QPushButton#tab:hover { color: {TEXT}; }
+QPushButton#tab:checked { color: {ACCENT}; border-bottom: 2px solid {ACCENT};
+    font-weight: 600; }
+QPushButton#chip { background: {BG}; border: 1px solid {BORDER};
+    border-radius: 14px; padding: 6px 12px; color: {DIM}; font-size: 12px; }
+QPushButton#chip:hover { border-color: {ACCENT}; color: {TEXT}; }
+QPushButton#chip:checked { background: rgba(200, 169, 106, 0.16);
+    border-color: {ACCENT}; color: {ACCENT_PALE}; font-weight: 600; }
+QPushButton#chip:disabled { color: {DIM}; border-color: {BORDER}; }
+QPushButton#heroToggle { background: transparent; border: none;
+    color: {DIM}; text-align: left; padding: 4px 2px; font-size: 12px; }
+QPushButton#heroToggle:hover { color: {ACCENT}; }
+QLabel#badge { background: rgba(200, 169, 106, 0.14); color: {ACCENT};
+    border: 1px solid rgba(200, 169, 106, 0.35); border-radius: 9px;
+    padding: 2px 8px; font-size: 10px; font-weight: 600; }
+QScrollArea#heroScroll { background: transparent; border: none; }
+
 QLineEdit, QComboBox, QSpinBox { background: {CARD};
     border: 1px solid {BORDER}; border-radius: 8px; padding: 8px 10px;
     color: {TEXT}; selection-background-color: {ACCENT};

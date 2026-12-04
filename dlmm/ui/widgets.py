@@ -4,13 +4,14 @@ from __future__ import annotations
 
 import time
 
-from PyQt6.QtCore import Qt, pyqtSignal
+from PyQt6.QtCore import QPoint, QRect, QSize, Qt, pyqtSignal
 from PyQt6.QtGui import QPixmap
 from PyQt6.QtWidgets import (
     QDialog,
     QFrame,
     QHBoxLayout,
     QLabel,
+    QLayout,
     QMessageBox,
     QProgressBar,
     QPushButton,
@@ -20,6 +21,82 @@ from PyQt6.QtWidgets import (
 
 from dlmm.api.gamebanana import ModRecord
 from dlmm.core.system import open_url
+
+
+class FlowLayout(QLayout):
+    """Раскладка «в строку с переносом» — для чипов категорий и героев."""
+
+    def __init__(self, parent=None, margin=0, h_spacing=8, v_spacing=8) -> None:
+        super().__init__(parent)
+        self._items = []
+        self._h_spacing = h_spacing
+        self._v_spacing = v_spacing
+        self.setContentsMargins(margin, margin, margin, margin)
+
+    def addItem(self, item) -> None:  # noqa: N802 (Qt API)
+        self._items.append(item)
+
+    def count(self) -> int:
+        return len(self._items)
+
+    def itemAt(self, index: int):  # noqa: N802 (Qt API)
+        if 0 <= index < len(self._items):
+            return self._items[index]
+        return None
+
+    def takeAt(self, index: int):  # noqa: N802 (Qt API)
+        if 0 <= index < len(self._items):
+            return self._items.pop(index)
+        return None
+
+    def expandingDirections(self):  # noqa: N802 (Qt API)
+        return Qt.Orientation(0)
+
+    def hasHeightForWidth(self) -> bool:  # noqa: N802 (Qt API)
+        return True
+
+    def heightForWidth(self, width: int) -> int:  # noqa: N802 (Qt API)
+        return self._do_layout(QRect(0, 0, width, 0), True)
+
+    def setGeometry(self, rect: QRect) -> None:  # noqa: N802 (Qt API)
+        super().setGeometry(rect)
+        self._do_layout(rect, False)
+
+    def sizeHint(self) -> QSize:  # noqa: N802 (Qt API)
+        return self.minimumSize()
+
+    def minimumSize(self) -> QSize:  # noqa: N802 (Qt API)
+        size = QSize()
+        for item in self._items:
+            size = size.expandedTo(item.minimumSize())
+        margins = self.contentsMargins()
+        size += QSize(
+            margins.left() + margins.right(), margins.top() + margins.bottom()
+        )
+        return size
+
+    def _do_layout(self, rect: QRect, test_only: bool) -> int:
+        margins = self.contentsMargins()
+        effective = rect.adjusted(
+            margins.left(), margins.top(), -margins.right(), -margins.bottom()
+        )
+        x = effective.x()
+        y = effective.y()
+        line_height = 0
+        for item in self._items:
+            hint = item.sizeHint()
+            next_x = x + hint.width() + self._h_spacing
+            if next_x - self._h_spacing > effective.right() and line_height > 0:
+                x = effective.x()
+                y = y + line_height + self._v_spacing
+                next_x = x + hint.width() + self._h_spacing
+                line_height = 0
+            if not test_only:
+                item.setGeometry(QRect(QPoint(x, y), hint))
+            x = next_x
+            line_height = max(line_height, hint.height())
+        return y + line_height - rect.y() + margins.bottom()
+
 
 
 def human_size(num: float) -> str:
@@ -42,11 +119,11 @@ def human_count(num: int) -> str:
 
 
 class ModCard(QFrame):
-    """Карточка мода в каталоге: превью, название, автор, статистика, кнопка."""
+    """Карточка мода в каталоге: превью, категория, автор, статистика, кнопка."""
 
     install_requested = pyqtSignal(object)  # ModRecord
 
-    CARD_W, CARD_H = 236, 324
+    CARD_W, CARD_H = 236, 356
     PREVIEW_W, PREVIEW_H = 212, 128
 
     def __init__(self, record: ModRecord, installed: bool = False, parent: QWidget | None = None) -> None:
@@ -58,7 +135,7 @@ class ModCard(QFrame):
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(12, 12, 12, 12)
-        layout.setSpacing(6)
+        layout.setSpacing(5)
 
         self.preview = QLabel()
         self.preview.setObjectName("preview")
@@ -67,26 +144,60 @@ class ModCard(QFrame):
         self.preview.setText("…")
         layout.addWidget(self.preview)
 
+        # категория + версия
+        top = QHBoxLayout()
+        top.setSpacing(6)
+        category = record.category or "Мод"
+        self.badge_label = QLabel(category.upper())
+        self.badge_label.setObjectName("badge")
+        self.badge_label.setToolTip(category)
+        top.addWidget(self.badge_label)
+        top.addStretch(1)
+        if record.version:
+            version = record.version
+            version_label = QLabel(
+                version if version.lower().startswith("v") else f"v{version}"
+            )
+            version_label.setObjectName("dim")
+            top.addWidget(version_label)
+        layout.addLayout(top)
+
         self.name_label = QLabel(record.name)
         self.name_label.setWordWrap(True)
-        self.name_label.setMaximumHeight(40)
+        self.name_label.setFixedHeight(40)
+        self.name_label.setAlignment(
+            Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop
+        )
         layout.addWidget(self.name_label)
 
-        category = record.subcategory or record.category or "Мод"
-        self.meta_label = QLabel(category if not record.version else f"{category} · v{record.version}")
-        self.meta_label.setObjectName("dim")
-        layout.addWidget(self.meta_label)
-
-        self.stats_label = QLabel(
-            f"Лайки: {human_count(record.likes)}   Просмотры: {human_count(record.views)}"
-        )
-        self.stats_label.setObjectName("dim")
-        layout.addWidget(self.stats_label)
+        hero = record.subcategory or "—"
+        self.hero_label = QLabel(f"Герой: {hero}")
+        self.hero_label.setObjectName("dim")
+        self.hero_label.setToolTip(record.subcategory)
+        layout.addWidget(self.hero_label)
 
         self.author_label = QLabel(f"Автор: {record.author or '—'}")
         self.author_label.setObjectName("dim")
+        self.author_label.setToolTip(record.author)
         layout.addWidget(self.author_label)
 
+        stats = (
+            f"Лайки: {human_count(record.likes)}"
+            f"   ·   {human_count(record.views)} просмотров"
+        )
+        self.stats_label = QLabel(stats)
+        self.stats_label.setObjectName("dim")
+        layout.addWidget(self.stats_label)
+
+        if record.date_added:
+            added = time.strftime("%d.%m.%Y", time.localtime(record.date_added))
+            self.date_label = QLabel(f"Добавлен {added}")
+        else:
+            self.date_label = QLabel("")
+        self.date_label.setObjectName("dim")
+        layout.addWidget(self.date_label)
+
+        layout.addStretch(1)
         self.install_btn = QPushButton("Установить")
         self.install_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.install_btn.clicked.connect(lambda: self.install_requested.emit(self.record))

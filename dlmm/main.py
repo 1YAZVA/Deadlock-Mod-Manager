@@ -20,6 +20,7 @@ from dlmm.paths import asset
 from dlmm.ui.main_window import MainWindow, _default_logo
 from dlmm.ui.theme import apply as apply_theme
 from dlmm.ui.tray import TrayManager
+from dlmm.ui.win_theme import DarkTitleBarFilter
 
 logger = logging.getLogger("dlmm")
 
@@ -125,6 +126,10 @@ def main(argv: list[str] | None = None) -> int:
     app.setOrganizationName(APP_ID)
     app.setWindowIcon(_window_icon())
     apply_theme(app)
+    # Тёмный системный заголовок вместо белой полосы над интерфейсом.
+    dark_title_filter = DarkTitleBarFilter(app)
+    app.installEventFilter(dark_title_filter)
+    app._dark_title_filter = dark_title_filter  # noqa: SLF001 — держим ссылку
     _install_excepthook()
 
     urls = _pending_urls(args)

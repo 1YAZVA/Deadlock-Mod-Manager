@@ -14,6 +14,28 @@ APP_ID = "DeadlockModManager"
 # --- Константы игры ---------------------------------------------------------
 STEAM_APPID = 1422450            # Deadlock в Steam (steam://rungameid/1422450)
 GAMEBANANA_GAME_ID = 20948       # раздел Deadlock на GameBanana (apiv11)
+
+# Категории модов Deadlock на GameBanana. Порядок и подписи повторяют
+# deadlockru.ru: (подпись, имя категории в API, id категории).
+MOD_CATEGORIES = (
+    ("Все", "", 0),
+    ("Скины", "Skins", 33295),
+    ("Интерфейс", "HUD", 31713),
+    ("Модели", "Model Replacement", 33154),
+    ("Улучшения", "Quality of Life/Fixes", 46154),
+    ("Разное", "Other/Misc", 31710),
+    ("Карты", "Maps", 37225),
+    ("Геймплей", "Gameplay Modifications", 33331),
+    ("Анимации", "Animations", 47611),
+)
+
+# Сортировки каталога (алиасы из Mod/ListFilterConfig).
+MOD_SORTS = (
+    ("Популярные", "Generic_MostLiked"),
+    ("Новые", "Generic_Newest"),
+    ("Обновлённые", "Generic_LatestModified"),
+)
+
 DEFAULT_GAME_DIR_NAME = "Citadel"            # steamapps/common/Citadel
 DEFAULT_PROCESS_NAME = "citadel.exe"         # процесс игры для Vanilla-режима
 ADDONS_SUBPATH = Path("game") / "citadel" / "addons"  # куда кладутся .vpk
@@ -77,7 +99,7 @@ class Settings:
     vanilla_watch_timeout: int = 180             # сколько секунд ждать запуск игры (Vanilla)
 
     # Каталог
-    per_page: int = 15                           # записей ленты GameBanana на страницу
+    per_page: int = 24                           # записей GameBanana на страницу
 
     # Окно
     window_size: list[int] = field(default_factory=lambda: [1180, 760])
@@ -115,7 +137,7 @@ class Settings:
         self.vanilla_watch_timeout = _as_int(
             self.vanilla_watch_timeout, 180, 30, 3600
         )
-        self.per_page = _as_int(self.per_page, 15, 1, 15)
+        self.per_page = _as_int(self.per_page, 24, 1, 48)
 
         size = self.window_size
         if (

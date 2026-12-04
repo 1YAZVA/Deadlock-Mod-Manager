@@ -286,7 +286,7 @@ class SettingsTests(AppDataMixin):
             encoding="utf-8",
         )
         settings = Settings.load()
-        self.assertEqual(settings.per_page, 15)
+        self.assertEqual(settings.per_page, 48)
         self.assertEqual(settings.vanilla_watch_timeout, 30)
         self.assertEqual(settings.window_size, [1180, 760])
         self.assertTrue(settings.minimize_to_tray)
@@ -404,6 +404,129 @@ class GameInfoTests(AppDataMixin):
         self.assertFalse(manager.mods_search_path_enabled())
         self.assertTrue(manager.ensure_mods_search_path())
         self.assertTrue(manager.mods_search_path_enabled())
+
+
+class CatalogApiTests(unittest.TestCase):
+    """Серверные фильтры каталога (Mod/Index) и категории/герои."""
+
+    @staticmethod
+    def _record() -> dict:
+        return {
+            "_idRow": 42,
+            "_sName": "Seven test skin",
+            "_sModelName": "Mod",
+            "_sVersion": "1.2",
+            "_aSubmitter": {"_sName": "Tester"},
+            "_aRootCategory": {"_sName": "Skins"},
+            "_aSubCategory": {"_sName": "Seven"},
+            "_nLikeCount": 7,
+            "_nViewCount": 70,
+            "_nPostCount": 3,
+            "_tsDateAdded": 100,
+            "_tsDateModified": 200,
+            "_sProfileUrl": "https://gamebanana.com/mods/42",
+            "_aPreviewMedia": {"_aImages": []},
+        }
+
+    def test_list_mods_passes_sort_and_category(self) -> None:
+        from dlmm.api.gamebanana import GameBananaClient
+
+        client = GameBananaClient()
+        calls: list[tuple[str, dict]] = []
+
+        def fake_get(path: str, params: dict | None = None):
+            calls.append((path, params or {}))
+            return {
+                "_aMetadata": {"_nRecordCount": 90},
+                "_aRecords": [self._record()],
+            }
+
+        client._get_data = fake_get  # type: ignore[method-assign]
+        records, total = client.list_mods(
+            3, 24, sort="Generic_Newest", category_id=33322
+        )
+
+        self.assertEqual(total, 90)
+        self.assertEqual(calls[0][0], "/Mod/Index")
+        params = calls[0][1]
+        self.assertEqual(params["_nPage"], 3)
+        self.assertEqual(params["_nPerpage"], 24)
+        self.assertEqual(params["_sSort"], "Generic_Newest")
+        self.assertEqual(params["_aFilters[Generic_Game]"], 20948)
+        self.assertEqual(params["_aFilters[Generic_Category]"], 33322)
+        self.assertEqual(len(records), 1)
+        record = records[0]
+        self.assertEqual(record.mod_id, 42)
+        self.assertEqual(record.subcategory, "Seven")
+        self.assertEqual(record.comments, 3)
+        self.assertEqual(record.date_modified, 200)
+
+    def test_list_mods_without_category_has_no_filter(self) -> None:
+        from dlmm.api.gamebanana import GameBananaClient
+
+        client = GameBananaClient()
+        captured: dict = {}
+
+        def fake_get(path: str, params: dict | None = None):
+            captured.update(params or {})
+            return {"_aMetadata": {"_nRecordCount": 0}, "_aRecords": []}
+
+        client._get_data = fake_get  # type: ignore[method-assign]
+        client.list_mods(1, 999)
+        self.assertNotIn("_aFilters[Generic_Category]", captured)
+        self.assertEqual(captured["_nPerpage"], 48)  # защитный верхний предел
+
+    def test_subcategories_parse_ids_and_counts(self) -> None:
+        from dlmm.api.gamebanana import CatalogCategory, GameBananaClient
+
+        client = GameBananaClient()
+        captured: dict = {}
+
+        def fake_get(path: str, params: dict | None = None):
+            captured["path"] = path
+            captured["params"] = params or {}
+            return [
+                {
+                    "_sName": "Seven",
+                    "_sUrl": "https://gamebanana.com/mods/cats/33322",
+                    "_nItemCount": 90,
+                },
+                {"_sName": "Broken", "_sUrl": "", "_nItemCount": 1},
+            ]
+
+        client._get_data = fake_get  # type: ignore[method-assign]
+        heroes = client.get_subcategories(33295)
+        self.assertEqual(captured["path"], "/ModCategory/33295/SubCategories")
+        self.assertEqual(captured["params"]["_idGameRow"], 20948)
+        self.assertEqual(
+            heroes,
+            [CatalogCategory(cat_id=33322, name="Seven", count=90)],
+        )
+
+    def test_categories_parse_root_rows(self) -> None:
+        from dlmm.api.gamebanana import GameBananaClient
+
+        client = GameBananaClient()
+
+        def fake_get(path: str, params: dict | None = None):
+            return {
+                "_aModRootCategories": [
+                    {"_idRow": 33295, "_sName": "Skins", "_nItemCount": 4871},
+                    {"_idRow": None, "_sName": "Broken"},
+                ]
+            }
+
+        client._get_data = fake_get  # type: ignore[method-assign]
+        categories = client.get_categories()
+        self.assertEqual(len(categories), 1)
+        self.assertEqual(categories[0].cat_id, 33295)
+        self.assertEqual(categories[0].count, 4871)
+
+    def test_dark_title_colorref_is_bbggrr(self) -> None:
+        from dlmm.ui.win_theme import _colorref
+
+        self.assertEqual(_colorref("#121614"), 0x141612)
+        self.assertEqual(_colorref("#c8a96a"), 0x6AA9C8)
 
 
 if __name__ == "__main__":

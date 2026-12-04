@@ -15,6 +15,7 @@ from PyQt6.QtNetwork import (
 )
 from PyQt6.QtWidgets import (
     QDialog,
+    QFrame,
     QGridLayout,
     QHBoxLayout,
     QLabel,
@@ -28,16 +29,40 @@ from PyQt6.QtWidgets import (
 
 from dlmm import __version__
 from dlmm.api.gamebanana import (
+    CatalogCategory,
     ModFile,
     ModRecord,
     parse_mmdl_url,
     safe_filename,
 )
-from dlmm.config import app_data_dir
+from dlmm.config import MOD_CATEGORIES, MOD_SORTS, app_data_dir
 from dlmm.core import steam
 from dlmm.core.mods import ModError
-from dlmm.ui.widgets import DownloadDialog, ModCard, human_size
+from dlmm.ui.widgets import (
+    DownloadDialog,
+    FlowLayout,
+    ModCard,
+    human_count,
+    human_size,
+)
 from dlmm.ui.workers import ApiWorker, CatalogLoader, DownloadWorker, SearchLoader
+
+_SKINS_ID = next(
+    (cat_id for _label, name, cat_id in MOD_CATEGORIES if name == "Skins"), 0
+)
+
+
+def _plural(count: int, one: str, few: str, many: str) -> str:
+    """44 -> «героя», 12 -> «героев», 21 -> «герой»."""
+    tail = count % 100
+    if 11 <= tail <= 14:
+        return many
+    tail = count % 10
+    if tail == 1:
+        return one
+    if 2 <= tail <= 4:
+        return few
+    return many
 
 
 class ModsPage(QWidget):
@@ -52,7 +77,7 @@ class ModsPage(QWidget):
         self._mods = mods
 
         self._cards: list[ModCard] = []
-        self._page = 0            # последняя загруженная страница ленты
+        self._page = 0            # последняя загруженная страница каталога
         self._total = 0
         self._loader: CatalogLoader | None = None
         self._search_worker: SearchLoader | None = None
@@ -60,6 +85,7 @@ class ModsPage(QWidget):
         self._search_query = ""
         self._search_page = 0
         self._pending_search: str | None = None
+        self._pending_refresh = False
         self._no_more = False
         self._profile_worker: ApiWorker | None = None
         self._profile_record: ModRecord | None = None
@@ -67,6 +93,24 @@ class ModsPage(QWidget):
         self._download_dialog: DownloadDialog | None = None
         self._download_ctx: tuple[ModRecord, dict, ModFile] | None = None
         self._pending_file_id: int | None = None  # для установки по ссылке 1-клик
+
+        # --- фильтры каталога (как на deadlockru.ru)
+        self._sort = MOD_SORTS[0][1]
+        self._category_id: int | None = None
+        self._hero_id: int | None = None
+        self._heroes: list[CatalogCategory] | None = None
+        self._hero_panel_open = False
+        self._categories_worker: ApiWorker | None = None
+        self._heroes_worker: ApiWorker | None = None
+        self._category_buttons: dict[int, QPushButton] = {}
+        self._category_labels: dict[int, str] = {
+            cat_id: label for label, _name, cat_id in MOD_CATEGORIES
+        }
+        self._sort_buttons: dict[str, QPushButton] = {}
+        self._hero_buttons: dict[int, QPushButton] = {}
+        self._hero_scroll: QScrollArea | None = None
+        self._hero_flow: FlowLayout | None = None
+        self._hero_toggle: QPushButton | None = None
 
         self._nam = QNetworkAccessManager(self)
         cache = QNetworkDiskCache(self)
@@ -83,7 +127,7 @@ class ModsPage(QWidget):
         titles = QVBoxLayout()
         title = QLabel("Каталог модов")
         title.setObjectName("h2")
-        subtitle = QLabel("GameBanana · Deadlock (Game ID 20948)")
+        subtitle = QLabel("GameBanana · Deadlock · фильтры как на deadlockru.ru")
         subtitle.setObjectName("dim")
         titles.addWidget(title)
         titles.addWidget(subtitle)
@@ -98,7 +142,7 @@ class ModsPage(QWidget):
         search_row = QHBoxLayout()
         self._search = QLineEdit()
         self._search.setPlaceholderText(
-            "Поиск: Enter — по всему каталогу, ввод — фильтр загруженных…"
+            "Поиск по каталогу: ввод — фильтр загруженных, Enter — поиск на GameBanana"
         )
         self._search.setClearButtonEnabled(True)
         self._search.textChanged.connect(self._on_search_changed)
@@ -109,6 +153,65 @@ class ModsPage(QWidget):
         self._search_btn.clicked.connect(self._start_search)
         search_row.addWidget(self._search_btn)
         root.addLayout(search_row)
+
+        # --- панель фильтров: сортировка, категории, герои
+        filters = QFrame()
+        filters.setObjectName("filterPanel")
+        fl = QVBoxLayout(filters)
+        fl.setContentsMargins(14, 8, 14, 10)
+        fl.setSpacing(8)
+
+        sort_row = QHBoxLayout()
+        sort_row.setSpacing(18)
+        for label, alias in MOD_SORTS:
+            btn = QPushButton(label)
+            btn.setObjectName("tab")
+            btn.setCheckable(True)
+            btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            btn.clicked.connect(lambda _=False, a=alias: self._set_sort(a))
+            self._sort_buttons[alias] = btn
+            sort_row.addWidget(btn)
+        sort_row.addStretch(1)
+        self._reset_btn = QPushButton("Сбросить фильтры")
+        self._reset_btn.setObjectName("gold")
+        self._reset_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._reset_btn.clicked.connect(self._reset_filters)
+        self._reset_btn.hide()
+        sort_row.addWidget(self._reset_btn)
+        fl.addLayout(sort_row)
+
+        category_flow = FlowLayout(h_spacing=8, v_spacing=8)
+        for label, _name, cat_id in MOD_CATEGORIES:
+            btn = QPushButton(label)
+            btn.setObjectName("chip")
+            btn.setCheckable(True)
+            btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            btn.clicked.connect(lambda _=False, c=cat_id: self._set_category(c))
+            self._category_buttons[cat_id] = btn
+            category_flow.addWidget(btn)
+        fl.addLayout(category_flow)
+
+        self._hero_toggle = QPushButton("Герои  ·  развернуть")
+        self._hero_toggle.setObjectName("heroToggle")
+        self._hero_toggle.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._hero_toggle.clicked.connect(self._toggle_heroes)
+        fl.addWidget(self._hero_toggle)
+
+        self._hero_scroll = QScrollArea()
+        self._hero_scroll.setObjectName("heroScroll")
+        self._hero_scroll.setWidgetResizable(True)
+        self._hero_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self._hero_scroll.setHorizontalScrollBarPolicy(
+            Qt.ScrollBarPolicy.ScrollBarAlwaysOff
+        )
+        self._hero_scroll.setFixedHeight(184)
+        self._hero_scroll.hide()
+        self._hero_holder = QWidget()
+        self._hero_flow = FlowLayout(self._hero_holder, h_spacing=8, v_spacing=8)
+        self._hero_scroll.setWidget(self._hero_holder)
+        fl.addWidget(self._hero_scroll)
+
+        root.addWidget(filters)
 
         # --- сетка карточек
         self._grid_holder = QWidget()
@@ -137,17 +240,29 @@ class ModsPage(QWidget):
         self._error_label.hide()
         root.addWidget(self._error_label)
 
+        self._sync_filter_buttons()
+
         # первая загрузка — чуть позже показа окна, чтобы UI отрисовался
         QTimer.singleShot(150, self.refresh)
+        QTimer.singleShot(450, self._load_categories)
 
     # ------------------------------------------------------------- каталог
     def refresh(self) -> None:
-        """Сбрасывает каталог и грузит первую страницу ленты."""
+        """Сбрасывает каталог и грузит первую страницу с текущими фильтрами."""
         if self._loader is not None and self._loader.isRunning():
+            self._pending_refresh = True
             return
         if self._search_worker is not None and self._search_worker.isRunning():
+            self._pending_refresh = True
             return
+        if self._search.text():
+            # «Обновить» и смена фильтра возвращают полноценный каталог,
+            # а не срез по старому поисковому запросу.
+            self._search.blockSignals(True)
+            self._search.clear()
+            self._search.blockSignals(False)
         self._pending_search = None
+        self._pending_refresh = False
         self._search_mode = False
         self._search_query = ""
         self._search_page = 0
@@ -158,6 +273,194 @@ class ModsPage(QWidget):
         self._relayout()
         self._fetch()
 
+    # ------------------------------------------------------------- фильтры
+    def _clear_search_mode(self) -> None:
+        """Выход из глобального поиска при выборе фильтра."""
+        if not self._search_mode and not self._search.text():
+            return
+        self._search.blockSignals(True)
+        self._search.clear()
+        self._search.blockSignals(False)
+        self._search_mode = False
+        self._search_query = ""
+        self._search_page = 0
+
+    def _set_sort(self, alias: str) -> None:
+        self._clear_search_mode()
+        self._sort = alias or MOD_SORTS[0][1]
+        self._sync_filter_buttons()
+        self.refresh()
+
+    def _set_category(self, cat_id: int) -> None:
+        self._clear_search_mode()
+        self._category_id = int(cat_id) or None
+        # Герои — это подкатегории «Скинов», с другой категорией несовместимы.
+        if self._category_id != _SKINS_ID:
+            self._hero_id = None
+        self._sync_filter_buttons()
+        self.refresh()
+
+    def _set_hero(self, hero_id: int) -> None:
+        self._clear_search_mode()
+        self._hero_id = int(hero_id) or None
+        if self._hero_id:
+            self._category_id = _SKINS_ID
+        self._sync_filter_buttons()
+        self.refresh()
+
+    def _reset_filters(self) -> None:
+        self._clear_search_mode()
+        self._sort = MOD_SORTS[0][1]
+        self._category_id = None
+        self._hero_id = None
+        self._sync_filter_buttons()
+        self.refresh()
+
+    def _active_filter_label(self) -> str:
+        if not (
+            self._category_id
+            or self._hero_id
+            or self._sort != MOD_SORTS[0][1]
+        ):
+            return ""
+        parts: list[str] = []
+        if self._category_id:
+            parts.append(self._category_labels.get(self._category_id, ""))
+        if self._hero_id:
+            hero = self._hero_name()
+            if hero:
+                parts.append(hero)
+        parts.append(
+            next(
+                (label for label, alias in MOD_SORTS if alias == self._sort),
+                "",
+            )
+        )
+        return " · ".join(part for part in parts if part)
+
+    def _hero_name(self) -> str:
+        if self._heroes and self._hero_id:
+            for hero in self._heroes:
+                if hero.cat_id == self._hero_id:
+                    return hero.name
+        return ""
+
+    def _sync_filter_buttons(self) -> None:
+        for alias, btn in self._sort_buttons.items():
+            btn.setChecked(alias == self._sort)
+        for cat_id, btn in self._category_buttons.items():
+            selected = self._category_id is None if cat_id == 0 else cat_id == self._category_id
+            btn.setChecked(selected)
+        for hero_id, btn in self._hero_buttons.items():
+            selected = self._hero_id is None if hero_id == 0 else hero_id == self._hero_id
+            btn.setChecked(selected)
+        if self._hero_toggle is not None:
+            arrow = "свернуть" if self._hero_panel_open else "развернуть"
+            count = len(self._heroes or [])
+            suffix = (
+                f"  ·  {count} {_plural(count, 'герой', 'героя', 'героев')}"
+                if count
+                else ""
+            )
+            chosen = f"  ·  {self._hero_name()}" if self._hero_id else ""
+            self._hero_toggle.setText(f"Герои  ·  {arrow}{suffix}{chosen}")
+        active = bool(
+            self._category_id
+            or self._hero_id
+            or self._sort != MOD_SORTS[0][1]
+        )
+        self._reset_btn.setVisible(active)
+
+    def _load_categories(self) -> None:
+        if self._categories_worker is not None:
+            return
+        worker = ApiWorker(self._client.get_categories, parent=self)
+        self._categories_worker = worker
+        worker.ok.connect(self._on_categories)
+        worker.err.connect(lambda _msg: None)  # счётчики — необязательный бонус
+        worker.finished.connect(self._on_categories_finished)
+        worker.start()
+
+    def _on_categories(self, categories: list) -> None:
+        counts = {
+            category.cat_id: category.count
+            for category in categories
+            if isinstance(category, CatalogCategory)
+        }
+        for cat_id, btn in self._category_buttons.items():
+            label = self._category_labels.get(cat_id, "")
+            if label and counts.get(cat_id):
+                btn.setText(f"{label}  {human_count(counts[cat_id])}")
+
+    def _on_categories_finished(self) -> None:
+        if self._categories_worker is not None:
+            self._categories_worker.deleteLater()
+            self._categories_worker = None
+
+    def _toggle_heroes(self) -> None:
+        self._hero_panel_open = not self._hero_panel_open
+        if self._hero_panel_open and self._heroes is None:
+            self._load_heroes()
+        if self._hero_scroll is not None:
+            self._hero_scroll.setVisible(self._hero_panel_open)
+        self._sync_filter_buttons()
+
+    def _load_heroes(self) -> None:
+        if self._heroes_worker is not None or not _SKINS_ID:
+            return
+        worker = ApiWorker(self._client.get_subcategories, _SKINS_ID, parent=self)
+        self._heroes_worker = worker
+        worker.ok.connect(self._on_heroes)
+        worker.err.connect(self._on_heroes_error)
+        worker.finished.connect(self._on_heroes_finished)
+        worker.start()
+
+    def _on_heroes(self, heroes: list) -> None:
+        self._heroes = [h for h in heroes if isinstance(h, CatalogCategory)]
+        self._populate_heroes()
+
+    def _on_heroes_error(self, _message: str) -> None:
+        # Панель остаётся открытой, но без героев — каталог при этом работает.
+        self._heroes = []
+        self._populate_heroes()
+
+    def _on_heroes_finished(self) -> None:
+        if self._heroes_worker is not None:
+            self._heroes_worker.deleteLater()
+            self._heroes_worker = None
+
+    def _populate_heroes(self) -> None:
+        flow = self._hero_flow
+        if flow is None:
+            return
+        while flow.count():
+            item = flow.takeAt(0)
+            widget = item.widget()
+            if widget is not None:
+                widget.deleteLater()
+        self._hero_buttons.clear()
+
+        self._add_hero_chip(flow, "Все герои", 0)
+        for hero in self._heroes or []:
+            text = (
+                f"{hero.name}  {human_count(hero.count)}"
+                if hero.count
+                else hero.name
+            )
+            self._add_hero_chip(flow, text, hero.cat_id)
+        self._hero_holder.adjustSize()
+        self._sync_filter_buttons()
+
+    def _add_hero_chip(self, flow: FlowLayout, text: str, hero_id: int) -> None:
+        btn = QPushButton(text)
+        btn.setObjectName("chip")
+        btn.setCheckable(True)
+        btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        btn.clicked.connect(lambda _=False, h=hero_id: self._set_hero(h))
+        flow.addWidget(btn)
+        self._hero_buttons[hero_id] = btn
+
+    # -------------------------------------------------------------- поиск
     def _start_search(self) -> None:
         """Ищет по всему каталогу GameBanana (кнопка «Найти» / Enter)."""
         query = self._search.text().strip()
@@ -178,6 +481,7 @@ class ModsPage(QWidget):
 
     def _run_search(self, query: str) -> None:
         self._pending_search = None
+        self._pending_refresh = False
         self._error_label.hide()
         self._search_mode = True
         self._search_query = query
@@ -205,7 +509,12 @@ class ModsPage(QWidget):
         self._set_busy(True)
         self._error_label.hide()
         self._loader = CatalogLoader(
-            self._client, self._page + 1, self._settings.per_page, parent=self
+            self._client,
+            self._page + 1,
+            self._settings.per_page,
+            sort=self._sort,
+            category_id=self._hero_id or self._category_id,
+            parent=self,
         )
         self._loader.got.connect(self._on_loaded)
         self._loader.err.connect(self._on_error)
@@ -233,6 +542,10 @@ class ModsPage(QWidget):
         if self._search_worker is not None:
             self._search_worker.deleteLater()
             self._search_worker = None
+        if self._pending_refresh:
+            self._pending_refresh = False
+            QTimer.singleShot(0, self.refresh)
+            return
         QTimer.singleShot(0, self._run_pending_search)
 
     def _on_search_loaded(self, records: list, total: int) -> None:
@@ -248,12 +561,25 @@ class ModsPage(QWidget):
         if self._loader is not None:
             self._loader.deleteLater()
             self._loader = None
+        if self._pending_refresh:
+            self._pending_refresh = False
+            QTimer.singleShot(0, self.refresh)
+            return
         QTimer.singleShot(0, self._run_pending_search)
 
     def _set_busy(self, busy: bool) -> None:
         self._refresh_btn.setEnabled(not busy)
         self._more_btn.setEnabled(not busy and not self._exhausted())
         self._search_btn.setEnabled(not busy)
+        self._reset_btn.setEnabled(not busy)
+        if self._hero_toggle is not None:
+            self._hero_toggle.setEnabled(not busy)
+        for button in (
+            list(self._category_buttons.values())
+            + list(self._sort_buttons.values())
+            + list(self._hero_buttons.values())
+        ):
+            button.setEnabled(not busy)
         self._more_btn.setText("Загрузка…" if busy else "Загрузить ещё")
 
     def _exhausted(self) -> bool:
@@ -268,7 +594,7 @@ class ModsPage(QWidget):
         }
         known_ids = {card.record.mod_id for card in self._cards}
         for record in records:
-            # При пагинации лента может «сдвинуться» и отдать уже загруженный мод.
+            # При пагинации каталог может «сдвинуться» и отдать уже загруженный мод.
             if record.mod_id in known_ids:
                 continue
             known_ids.add(record.mod_id)
@@ -308,14 +634,26 @@ class ModsPage(QWidget):
                 )
         elif self._search.text().strip():
             self._count_label.setText(
-                f"Найдено: {len(visible)} из загруженных {len(self._cards)}"
+                f"Найдено {len(visible)} из загруженных {len(self._cards)}"
             )
         else:
+            active = self._active_filter_label()
+            suffix = f" · {active}" if active else ""
+            if not self._category_id and not self._hero_id and self._total:
+                self._category_buttons[0].setText(
+                    f"{self._category_labels[0]}  {human_count(self._total)}"
+                )
             self._count_label.setText(
-                f"Показано: {len(self._cards)} из ~{self._total} записей Deadlock"
+                f"Показано {len(self._cards)} из ~{self._total}{suffix}"
             )
 
     def _on_search_changed(self) -> None:
+        if not self._search.text().strip() and self._search_mode:
+            self._search_mode = False
+            self._search_query = ""
+            self._search_page = 0
+            self.refresh()
+            return
         self._relayout()
         self._update_counts()
 
@@ -635,6 +973,8 @@ class ModsPage(QWidget):
             self._search_worker,
             self._profile_worker,
             self._download_worker,
+            self._categories_worker,
+            self._heroes_worker,
         ):
             if worker is None or not worker.isRunning():
                 continue
