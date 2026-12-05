@@ -13,12 +13,10 @@
 """
 from __future__ import annotations
 
-import locale
 import os
 import re
 import subprocess
 import sys
-import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -205,46 +203,27 @@ def download_update(
                 pass
 
 
-def build_installer_script(
+def build_installer_args(
     installer: Path,
     app_exe: Path | None,
-    wait_pid: int | None = None,
-) -> str:
-    """Команда для cmd.exe: дождаться выхода, тихо установить, перезапустить.
+) -> list[str]:
+    """Аргументы тихой установки обновления.
 
-    Приложение перед обновлением завершается, поэтому установщик запускает
-    отдельный cmd-процесс. Он ждёт завершения процесса приложения (``wait_pid``),
-    ставит обновление без окон и снова открывает уже новую версию.
+    ``/DIR`` обязателен: без него Inno Setup может поставить новую версию в
+    папку по умолчанию, а не туда, откуда запущено приложение (например, на
+    другой диск). Перезапуск выполняет сам установщик (секция ``[Run]``).
     """
-    quote = subprocess.list2cmdline
-    lines = ["@echo off"]
-    if wait_pid:
-        lines.extend(
-            [
-                "set /a _dlmm_wait=0",
-                ":wait_app",
-                (
-                    f'tasklist /FI "PID eq {wait_pid}" /FO CSV /NH 2>nul '
-                    f'| find "{wait_pid}" >nul'
-                ),
-                "if errorlevel 1 goto app_closed",
-                "set /a _dlmm_wait+=1",
-                "if %_dlmm_wait% GEQ 15 goto app_closed",
-                "ping 127.0.0.1 -n 2 >nul",
-                "goto wait_app",
-                ":app_closed",
-            ]
-        )
-    else:
-        lines.append("ping 127.0.0.1 -n 3 >nul")
-    lines.append(
-        f'start "" /wait {quote([str(installer)])} '
-        "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /CLOSEAPPLICATIONS"
-    )
+    args = [
+        str(installer),
+        "/VERYSILENT",
+        "/SUPPRESSMSGBOXES",
+        "/NORESTART",
+        "/CLOSEAPPLICATIONS",
+    ]
     if app_exe is not None:
-        lines.append(f'start "" {quote([str(app_exe)])}')
-    lines.append('del "%~f0" >nul 2>&1')
-    return "\r\n".join(lines) + "\r\n"
+        args.append(f"/DIR={Path(app_exe).parent}")
+    args.append(f"/LOG={Path(installer).with_name('install.log')}")
+    return args
 
 
 def current_app_exe() -> Path | None:
@@ -269,32 +248,27 @@ def launch_installer_and_restart(
     installer: Path,
     app_exe: Path | None = None,
 ) -> Path:
-    """Запускает тихую установку в отдельном процессе и возвращает путь к .cmd."""
+    """Запускает установщик обновления отдельным процессом.
+
+    Приложение должно завершиться сразу после вызова: установщик сам ждёт
+    освобождения файлов (``/CLOSEAPPLICATIONS``), ставит новую версию в
+    ``/DIR`` и перезапускает её через свою секцию ``[Run]``.
+    """
     installer = Path(installer)
     if not installer.exists():
         raise UpdateError("Установщик обновления не найден")
     if app_exe is None:
         app_exe = current_app_exe()
 
-    script = Path(tempfile.gettempdir()) / f"dlmm_update_{os.getpid()}.cmd"
-    text = build_installer_script(installer, app_exe, wait_pid=os.getpid())
-    try:
-        encoding = "mbcs" if sys.platform == "win32" else locale.getpreferredencoding(False)
-        script.write_text(text, encoding=encoding, errors="replace")
-    except OSError as exc:
-        raise UpdateError(f"Не удалось подготовить установку: {exc}") from exc
-
-    flags = 0
-    if sys.platform == "win32":
-        flags = getattr(subprocess, "DETACHED_PROCESS", 0) | getattr(
-            subprocess, "CREATE_NEW_PROCESS_GROUP", 0
-        )
+    args = build_installer_args(installer, app_exe)
     try:
         subprocess.Popen(
-            ["cmd.exe", "/c", str(script)],
+            args,
             close_fds=True,
-            creationflags=flags,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
         )
     except OSError as exc:
         raise UpdateError(f"Не удалось запустить установщик: {exc}") from exc
-    return script
+    return installer

@@ -148,30 +148,48 @@ class DownloadTests(unittest.TestCase):
                 updater.download_update(info, Path(tmp) / "Setup_DLMM.exe")
 
 
-class InstallerScriptTests(unittest.TestCase):
-    def test_script_installs_silently_and_restarts(self) -> None:
-        script = updater.build_installer_script(
+class InstallerCommandTests(unittest.TestCase):
+    def test_installs_silently_into_current_folder(self) -> None:
+        args = updater.build_installer_args(
             Path(r"C:\Temp\Setup_DLMM.exe"),
-            Path(r"C:\Program Files\Deadlock Mod Manager\DeadlockModManager.exe"),
+            Path(r"D:\Deadlock-Mod-Manager\Deadlock Mod Manager\DeadlockModManager.exe"),
         )
-        self.assertIn("/VERYSILENT", script)
-        self.assertIn("/SUPPRESSMSGBOXES", script)
-        self.assertIn("/NORESTART", script)
-        self.assertIn("Setup_DLMM.exe", script)
-        self.assertIn("DeadlockModManager.exe", script)
-        self.assertIn("ping 127.0.0.1", script)
+        self.assertEqual(args[0], r"C:\Temp\Setup_DLMM.exe")
+        for flag in (
+            "/VERYSILENT",
+            "/SUPPRESSMSGBOXES",
+            "/NORESTART",
+            "/CLOSEAPPLICATIONS",
+        ):
+            self.assertIn(flag, args)
+        # Обновление должно ставиться туда же, откуда запущено приложение,
+        # даже если это другой диск, а не папка по умолчанию.
+        self.assertIn(r"/DIR=D:\Deadlock-Mod-Manager\Deadlock Mod Manager", args)
+        self.assertIn(r"/LOG=C:\Temp\install.log", args)
 
-    def test_script_without_app_exe_does_not_restart(self) -> None:
-        script = updater.build_installer_script(Path(r"C:\Temp\Setup_DLMM.exe"), None)
-        self.assertEqual(script.count('start ""'), 1)
+    def test_without_app_exe_has_no_dir(self) -> None:
+        args = updater.build_installer_args(Path(r"C:\Temp\Setup_DLMM.exe"), None)
+        self.assertFalse([arg for arg in args if arg.startswith("/DIR=")])
+        self.assertTrue([arg for arg in args if arg.startswith("/LOG=")])
 
-    def test_script_waits_for_application_exit(self) -> None:
-        script = updater.build_installer_script(
-            Path(r"C:\Temp\Setup_DLMM.exe"), None, wait_pid=4242
-        )
-        self.assertIn(":wait_app", script)
-        self.assertIn('tasklist /FI "PID eq 4242"', script)
-        self.assertIn("goto wait_app", script)
+    def test_launch_starts_installer_process(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            installer = Path(tmp) / "Setup_DLMM.exe"
+            installer.write_bytes(b"MZ")
+            with mock.patch.object(updater.subprocess, "Popen") as popen:
+                result = updater.launch_installer_and_restart(
+                    installer, Path(r"C:\Apps\DeadlockModManager.exe")
+                )
+            self.assertEqual(result, installer)
+            popen.assert_called_once()
+            called_args = popen.call_args.args[0]
+            self.assertEqual(called_args[0], str(installer))
+            self.assertIn("/VERYSILENT", called_args)
+
+    def test_missing_installer_is_an_error(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            with self.assertRaises(updater.UpdateError):
+                updater.launch_installer_and_restart(Path(tmp) / "missing.exe")
 
 
 if __name__ == "__main__":

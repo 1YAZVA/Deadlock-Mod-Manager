@@ -186,15 +186,22 @@ class MainWindow(QMainWindow):
             self._update_check_worker = None
 
     def _install_update(self, installer_path) -> None:
-        """Запускает тихую установку и перезапуск после скачивания."""
+        """Запускает тихую установку; установщик сам перезапустит приложение."""
+        installer = Path(installer_path)
+        if not installer.exists():
+            QMessageBox.critical(self, "Обновление", "Установщик обновления не найден")
+            return
+        self._flash_status("Установка обновления — приложение перезапустится…", 8000)
+        # Сначала полностью останавливаем фоновые задачи и закрываем файлы,
+        # и только потом запускаем установщик: иначе он может упереться в
+        # занятый DeadlockModManager.exe и тихо ничего не установить.
+        self._update_banner.shutdown()
+        self.shutdown_cleanup()
         try:
-            launch_installer_and_restart(Path(installer_path))
+            launch_installer_and_restart(installer)
         except UpdateError as exc:
             QMessageBox.critical(self, "Обновление", str(exc))
             return
-        self._flash_status("Установка обновления — приложение перезапустится…", 8000)
-        self._update_banner.shutdown()
-        self.shutdown_cleanup()
         QApplication.quit()
 
     # ------------------------------------------------------------ сайдбар
