@@ -123,14 +123,19 @@ class ModCard(QFrame):
 
     install_requested = pyqtSignal(object)  # ModRecord
 
-    CARD_W, CARD_H = 236, 356
-    PREVIEW_W, PREVIEW_H = 212, 128
+    # Карточка подстраивается под ширину колонки (см. set_card_width), чтобы
+    # плитки занимали всю ширину каталога, а обложки были крупнее.
+    CARD_W, CARD_H = 320, 430
+    PREVIEW_W, PREVIEW_H = 296, 178
+    PREVIEW_RATIO = 0.6
+    MIN_CARD_W = 280
+    MAX_CARD_W = 460
 
     def __init__(self, record: ModRecord, installed: bool = False, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.record = record
+        self._card_w = 0
         self.setObjectName("modCard")
-        self.setFixedSize(self.CARD_W, self.CARD_H)
         self.setToolTip("Двойной клик — открыть страницу мода на GameBanana")
 
         layout = QVBoxLayout(self)
@@ -203,7 +208,20 @@ class ModCard(QFrame):
         self.install_btn.clicked.connect(lambda: self.install_requested.emit(self.record))
         layout.addWidget(self.install_btn)
 
+        self.set_card_width(self.CARD_W)
         self.set_installed(installed)
+
+    # ---------------------------------------------------------------- размеры
+    def set_card_width(self, width: int) -> None:
+        """Подгоняет карточку под ширину колонки, увеличивая обложку."""
+        width = max(self.MIN_CARD_W, min(self.MAX_CARD_W, int(width)))
+        if width == self._card_w:
+            return
+        self._card_w = width
+        self.setFixedWidth(width)
+        preview_w = width - 24
+        preview_h = max(120, int(round(preview_w * self.PREVIEW_RATIO)))
+        self.preview.setFixedSize(preview_w, preview_h)
 
     # ------------------------------------------------------------- состояние
     def set_installed(self, installed: bool) -> None:
@@ -225,12 +243,16 @@ class ModCard(QFrame):
 
     def set_preview(self, pixmap: QPixmap) -> None:
         """Превью «обложкой» (обрезка по центру)."""
+        target = self.preview.size()
         scaled = pixmap.scaled(
-            self.PREVIEW_W,
-            self.PREVIEW_H,
+            target,
             Qt.AspectRatioMode.KeepAspectRatioByExpanding,
             Qt.TransformationMode.SmoothTransformation,
         )
+        if scaled.width() > target.width() or scaled.height() > target.height():
+            x = max(0, (scaled.width() - target.width()) // 2)
+            y = max(0, (scaled.height() - target.height()) // 2)
+            scaled = scaled.copy(x, y, target.width(), target.height())
         self.preview.setPixmap(scaled)
         self.preview.setAlignment(Qt.AlignmentFlag.AlignCenter)
 

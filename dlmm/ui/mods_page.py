@@ -80,6 +80,7 @@ class ModsPage(QWidget):
         # Текущая раскладка: сколько колонок и какие карточки видимы. Нужна,
         # чтобы не перестраивать всю сетку на каждый пиксель изменения размера.
         self._layout_cols = 0
+        self._layout_card_w = 0
         self._layout_visible: list[ModCard] = []
         self._page = 0            # последняя загруженная страница каталога
         self._total = 0
@@ -131,10 +132,8 @@ class ModsPage(QWidget):
         titles = QVBoxLayout()
         title = QLabel("Каталог модов")
         title.setObjectName("h2")
-        subtitle = QLabel("GameBanana · Deadlock · фильтры как на deadlockru.ru")
-        subtitle.setObjectName("dim")
         titles.addWidget(title)
-        titles.addWidget(subtitle)
+        titles.addStretch(1)
         head.addLayout(titles)
         head.addStretch(1)
         self._refresh_btn = QPushButton("Обновить")
@@ -221,9 +220,14 @@ class ModsPage(QWidget):
         self._grid_holder = QWidget()
         self._grid = QGridLayout(self._grid_holder)
         self._grid.setContentsMargins(0, 0, 0, 0)
-        self._grid.setSpacing(14)
+        self._grid.setSpacing(10)
         self._scroll = QScrollArea()
         self._scroll.setWidgetResizable(True)
+        # Горизонтальная прокрутка не нужна: карточки всегда подгоняются
+        # под ширину вьюпорта.
+        self._scroll.setHorizontalScrollBarPolicy(
+            Qt.ScrollBarPolicy.ScrollBarAlwaysOff
+        )
         self._scroll.setWidget(self._grid_holder)
 
         self._relayout_timer = QTimer(self)
@@ -697,7 +701,17 @@ class ModsPage(QWidget):
         if width <= 0:
             # До первого показа окна вьюпорт ещё не имеет размера.
             width = max(0, self.width() - 40)
-        return max(1, (width + spacing) // (ModCard.CARD_W + spacing))
+        per_card = ModCard.MIN_CARD_W + spacing
+        return max(1, int(width) // per_card)
+
+    def _card_width(self, cols: int) -> int:
+        """Ширина карточки, при которой ряд заполняет вьюпорт без зазоров."""
+        spacing = max(0, self._grid.horizontalSpacing())
+        width = self._scroll.viewport().width()
+        if width <= 0:
+            width = max(0, self.width() - 40)
+        available = width - spacing * (cols - 1)
+        return max(ModCard.MIN_CARD_W, min(ModCard.MAX_CARD_W, available // cols))
 
     def _schedule_relayout(self) -> None:
         """Отложенная перестройка сетки при изменении размера окна."""
@@ -719,17 +733,29 @@ class ModsPage(QWidget):
                 widget.deleteLater()
         self._cards.clear()
         self._layout_cols = 0
+        self._layout_card_w = 0
         self._layout_visible = []
 
     def _relayout(self) -> None:
         grid = self._grid
         cards = self._visible_cards()
         cols = self._columns()
-        # Пересобираем сетку только если изменилось число колонок или набор
-        # карточек. Иначе при каждом событии resize карточки дёргались бы.
-        if cols == self._layout_cols and cards == self._layout_visible:
+        card_w = self._card_width(cols)
+        # Сначала подгоняем ширину всех карточек под колонку: обложки должны
+        # быть крупными, а ряд — заполнять вьюпорт без пустых полос.
+        for card in self._cards:
+            card.set_card_width(card_w)
+        # Пересобираем сетку только если изменилось число колонок, ширина
+        # карточек или набор карточек. Иначе при каждом событии resize
+        # карточки дёргались бы.
+        if (
+            cols == self._layout_cols
+            and card_w == self._layout_card_w
+            and cards == self._layout_visible
+        ):
             return
         self._layout_cols = cols
+        self._layout_card_w = card_w
         # Именно копия: _visible_cards() может вернуть сам список _cards, и
         # иначе при добавлении новых карточек «снимок» менялся бы вместе с ним.
         self._layout_visible = list(cards)

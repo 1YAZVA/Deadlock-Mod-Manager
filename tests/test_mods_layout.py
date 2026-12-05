@@ -72,17 +72,41 @@ class ModsLayoutTests(unittest.TestCase):
         self.page._append_records(self.records)
         self._wait(120)
         narrow = self.page._layout_cols
+        narrow_card = self.page._layout_card_w
 
         self.page.resize(1700, 900)
         self._wait(200)
         wide = self.page._layout_cols
 
         self.assertGreater(wide, narrow)
+        self.assertGreaterEqual(wide_card := self.page._layout_card_w, ModCard.MIN_CARD_W)
+        self.assertGreater(wide_card * wide, narrow_card * narrow)
         self.assertEqual(self.page._grid.count(), len(self.records))
         # Ни одна карточка не должна стать отдельным окном при перестройке.
         self.assertEqual(
             [w for w in self.app.topLevelWidgets() if isinstance(w, ModCard)], []
         )
+
+    def test_cards_fill_viewport_width(self) -> None:
+        from dlmm.ui.widgets import ModCard
+
+        self.page._append_records(self.records)
+        self._wait(120)
+        width = self.page._scroll.viewport().width()
+        spacing = self.page._grid.horizontalSpacing()
+        cols = self.page._layout_cols
+        card_w = self.page._layout_card_w
+        used = cols * card_w + (cols - 1) * spacing
+
+        # Ряд не вылезает за вьюпорт и почти полностью заполняет его.
+        self.assertLessEqual(used, width)
+        self.assertLessEqual(width - used, max(spacing, cols))
+        self.assertGreaterEqual(card_w, ModCard.MIN_CARD_W)
+        # Новые карточки крупнее прежних (236 px), обложка — заметно больше.
+        self.assertGreater(card_w, 236)
+        self.assertGreater(self.page._cards[0].preview.width(), 212)
+        # Все карточки одной ширины, сетка без «дыр» справа.
+        self.assertEqual({card.width() for card in self.page._cards}, {card_w})
 
     def test_search_hides_and_restores_cards(self) -> None:
         self.page._append_records(self.records)
