@@ -125,6 +125,23 @@ class ModManagerTests(AppDataMixin):
         manager.delete("pak01_dir.vpk")
         self.assertEqual(manager.list_installed(), [])
 
+    def test_preview_url_is_stored_and_updated(self) -> None:
+        settings = self.make_game()
+        manager = ModManager(settings)
+        source = self.root / "pak02_dir.vpk"
+        source.write_bytes(b"vpk-data")
+
+        manager.install_vpk(
+            source, {"mod_id": 7, "preview_url": "https://x/preview.jpg"}
+        )
+        mod = manager.list_installed()[0]
+        self.assertEqual(mod.preview_url, "https://x/preview.jpg")
+
+        manager.set_preview_url("pak02_dir.vpk", "https://y/preview.jpg")
+        self.assertEqual(
+            manager.list_installed()[0].preview_url, "https://y/preview.jpg"
+        )
+
     def test_zip_with_multipart_vpk_is_one_mod(self) -> None:
         settings = self.make_game()
         manager = ModManager(settings)

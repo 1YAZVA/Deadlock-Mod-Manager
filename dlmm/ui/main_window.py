@@ -107,7 +107,7 @@ class MainWindow(QMainWindow):
 
         self._stack = QStackedWidget()
         self._mods_page = ModsPage(settings, client, mods)
-        self._installed_page = InstalledPage(settings, mods)
+        self._installed_page = InstalledPage(settings, mods, client)
         self._settings_page = SettingsPage(settings, client, mods)
         self._mods_page.installed_changed.connect(self._installed_page.refresh)
         self._installed_page.changed.connect(self._mods_page.sync_installed_state)
@@ -537,6 +537,7 @@ class MainWindow(QMainWindow):
                 update_worker.wait(1000)
         try:
             self._mods_page.shutdown()
+            self._installed_page.shutdown()
             self._settings_page.shutdown()
             self._update_banner.shutdown()
         except Exception:  # noqa: BLE001 — при выходе не роняем приложение

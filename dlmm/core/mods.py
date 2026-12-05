@@ -53,6 +53,7 @@ class InstalledMod:
     mod_id: int | None = None
     mod_name: str = ""
     author: str = ""
+    preview_url: str = ""
     installed_at: str = ""
     file_id: int | None = None
 
@@ -305,6 +306,7 @@ class ModManager:
                     mod_id=meta.get("mod_id"),
                     mod_name=meta.get("mod_name", ""),
                     author=meta.get("author", ""),
+                    preview_url=meta.get("preview_url", ""),
                     installed_at=meta.get("installed_at", ""),
                     file_id=meta.get("file_id"),
                 )
@@ -379,9 +381,23 @@ class ModManager:
             mod_id=meta.get("mod_id"),
             mod_name=meta.get("mod_name", ""),
             author=meta.get("author", ""),
+            preview_url=meta.get("preview_url", ""),
             installed_at=meta.get("installed_at", ""),
             file_id=meta.get("file_id"),
         )
+
+    def set_preview_url(self, file_name: str, preview_url: str) -> None:
+        """Запоминает обложку установленного мода для страницы «Установленные»."""
+        if not preview_url:
+            return
+        db = self._load_db()
+        key = _strip_off(file_name)
+        if key not in db:
+            return
+        if db[key].get("preview_url") == preview_url:
+            return
+        db[key]["preview_url"] = preview_url
+        self._save_db(db)
 
     def install_download(self, source: Path, meta: dict | None = None) -> list[InstalledMod]:
         """Устанавливает скачанный файл: .vpk напрямую, архив — с распаковкой.

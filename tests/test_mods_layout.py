@@ -108,6 +108,77 @@ class ModsLayoutTests(unittest.TestCase):
         # Все карточки одной ширины, сетка без «дыр» справа.
         self.assertEqual({card.width() for card in self.page._cards}, {card_w})
 
+    def test_autoload_requests_next_page_at_bottom(self) -> None:
+        from unittest import mock
+
+        self.page._no_more = False
+        self.page._total = 100
+        self.page._cards = []
+        self.page._fetch = mock.Mock()
+        # Контент короче вьюпорта (scrollbar max = 0) — догрузка нужна.
+        self.page._autoload_if_needed()
+        self.page._fetch.assert_called_once()
+
+        # Когда всё загружено, лишних запросов нет.
+        self.page._no_more = True
+        self.page._fetch.reset_mock()
+        self.page._autoload_if_needed()
+        self.page._fetch.assert_not_called()
+
+    def test_installed_page_shows_mod_icons(self) -> None:
+        from pathlib import Path
+        from types import SimpleNamespace
+
+        from PyQt6.QtGui import QPixmap
+
+        from dlmm.core.mods import InstalledMod
+        from dlmm.ui.installed_page import InstalledPage
+
+        url = "https://example.com/preview.jpg"
+
+        class _StubMods:
+            def list_installed(self):
+                return [
+                    InstalledMod(
+                        file_name="yamato.vpk",
+                        path=Path("yamato.vpk"),
+                        size=10,
+                        enabled=True,
+                        mod_name="Yamato",
+                        author="tester",
+                        preview_url=url,
+                    ),
+                    InstalledMod(
+                        file_name="manual.vpk",
+                        path=Path("manual.vpk"),
+                        size=20,
+                        enabled=False,
+                        mod_name="Manual mod",
+                    ),
+                ]
+
+            def mods_search_path_enabled(self) -> bool:
+                return True
+
+            @property
+            def addons_dir(self):
+                return None
+
+        page = InstalledPage(SimpleNamespace(game_path=""), _StubMods(), None)
+        # Заранее «скачанная» обложка — без сети.
+        page._pixmaps[url] = QPixmap(4, 4)
+        page.refresh()
+
+        first = page._table.item(0, 0)
+        second = page._table.item(1, 0)
+        self.assertIsNotNone(first)
+        self.assertIsNotNone(second)
+        self.assertFalse(first.icon().isNull())
+        # Для мода без обложки рисуется заглушка с буквой.
+        self.assertFalse(second.icon().isNull())
+        self.assertEqual(set(page._icon_items), {"yamato.vpk", "manual.vpk"})
+        page.deleteLater()
+
     def test_search_hides_and_restores_cards(self) -> None:
         self.page._append_records(self.records)
         self.page._search.setText("Mod 3")

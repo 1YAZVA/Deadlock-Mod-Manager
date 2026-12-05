@@ -239,6 +239,11 @@ class ModsPage(QWidget):
         # событие и пересчитываем колонки с небольшой задержкой, а не на
         # каждый кадр перетаскивания рамки.
         self._scroll.viewport().installEventFilter(self)
+        # Бесконечная лента: догружаем следующую страницу, когда прокрутка
+        # подходит к концу (или контент ещё не заполнил вьюпорт).
+        bar = self._scroll.verticalScrollBar()
+        bar.valueChanged.connect(self._on_scroll_value)
+        bar.rangeChanged.connect(self._on_scroll_range)
         root.addWidget(self._scroll, 1)
 
         # --- низ: счётчик + «загрузить ещё»
@@ -288,6 +293,7 @@ class ModsPage(QWidget):
         self._clear_cards()
         self._page = 0
         self._total = 0
+        self._scroll.verticalScrollBar().setValue(0)
         self._relayout()
         self._fetch()
 
@@ -507,6 +513,7 @@ class ModsPage(QWidget):
         self._no_more = False
         self._total = 0
         self._clear_cards()
+        self._scroll.verticalScrollBar().setValue(0)
         self._relayout()
         self._fetch()
 
@@ -574,6 +581,7 @@ class ModsPage(QWidget):
         self._append_records(records)
         self._update_counts()
         self._set_busy(False)
+        QTimer.singleShot(0, self._autoload_if_needed)
 
     def _on_loader_finished(self) -> None:
         if self._loader is not None:
@@ -633,6 +641,7 @@ class ModsPage(QWidget):
         self._append_records(records)
         self._update_counts()
         self._set_busy(False)
+        QTimer.singleShot(0, self._autoload_if_needed)
 
     def _on_error(self, message: str) -> None:
         self._set_busy(False)
@@ -716,6 +725,29 @@ class ModsPage(QWidget):
     def _schedule_relayout(self) -> None:
         """Отложенная перестройка сетки при изменении размера окна."""
         self._relayout_timer.start()
+
+    def _on_scroll_value(self, value: int) -> None:
+        bar = self._scroll.verticalScrollBar()
+        if bar.maximum() > 0 and value >= bar.maximum() - 280:
+            self._autoload_if_needed()
+
+    def _on_scroll_range(self, _minimum: int, maximum: int) -> None:
+        # Контент короче вьюпорта — сразу догружаем следующую страницу,
+        # чтобы внизу не оставалось пустого места.
+        if maximum <= 0:
+            QTimer.singleShot(0, self._autoload_if_needed)
+
+    def _autoload_if_needed(self) -> None:
+        """Догружает каталог, если пользователь у конца списка."""
+        if self._exhausted():
+            return
+        if self._loader is not None and self._loader.isRunning():
+            return
+        if self._search_worker is not None and self._search_worker.isRunning():
+            return
+        bar = self._scroll.verticalScrollBar()
+        if bar.maximum() <= 0 or bar.value() >= bar.maximum() - 280:
+            self._fetch()
 
     def eventFilter(self, obj, event):  # noqa: N802 (Qt API)
         if obj is self._scroll.viewport() and event.type() == QEvent.Type.Resize:
@@ -966,6 +998,7 @@ class ModsPage(QWidget):
             "mod_id": record.mod_id,
             "mod_name": profile.get("name") or record.name,
             "author": profile.get("author") or record.author,
+            "preview_url": profile.get("preview_url") or record.preview_url or "",
             "file_id": file_item.file_id,
             "installed_at": time.strftime("%Y-%m-%d %H:%M"),
         }
