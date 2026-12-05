@@ -1,0 +1,107 @@
+# -*- coding: utf-8 -*-
+"""Раскладка каталога: пересчёт колонок и отсутствие «прыгающих» карточек."""
+from __future__ import annotations
+
+import os
+import unittest
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+
+try:
+    from PyQt6.QtCore import QEventLoop, QTimer
+    from PyQt6.QtWidgets import QApplication
+except ImportError:  # pragma: no cover — PyQt6 не установлен
+    QApplication = None  # type: ignore[assignment]
+
+
+class _StubMods:
+    def list_installed(self) -> list:
+        return []
+
+
+@unittest.skipIf(QApplication is None, "PyQt6 не установлен")
+class ModsLayoutTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.app = QApplication.instance() or QApplication(["test-layout"])
+
+    def setUp(self) -> None:
+        from dlmm.api.gamebanana import ModRecord
+        from dlmm.config import Settings
+        from dlmm.ui import mods_page as page_module
+
+        self._page_module = page_module
+        self._orig_refresh = page_module.ModsPage.refresh
+        self._orig_categories = page_module.ModsPage._load_categories
+        # Страница не должна ходить в сеть во время теста раскладки.
+        page_module.ModsPage.refresh = lambda self: None
+        page_module.ModsPage._load_categories = lambda self: None
+
+        self.page = page_module.ModsPage(Settings(), object(), _StubMods())
+        self.page.resize(900, 700)
+        self.page.show()
+        self.records = [
+            ModRecord(mod_id=i, name=f"Mod {i}", author="author", category="Skins")
+            for i in range(1, 37)
+        ]
+
+    def tearDown(self) -> None:
+        self.page.close()
+        self.page.deleteLater()
+        self._page_module.ModsPage.refresh = self._orig_refresh
+        self._page_module.ModsPage._load_categories = self._orig_categories
+
+    def _wait(self, ms: int) -> None:
+        loop = QEventLoop()
+        QTimer.singleShot(ms, loop.quit)
+        loop.exec()
+
+    def test_new_cards_are_laid_out_after_first_page(self) -> None:
+        self.page._append_records(self.records[:24])
+        self.assertEqual(self.page._grid.count(), 24)
+
+        # Вторая страница: раньше «снимок» раскладки ссылался на тот же
+        # список карточек и новые карточки не попадали в сетку.
+        self.page._append_records(self.records[24:])
+        self.assertEqual(self.page._grid.count(), 36)
+        self.assertEqual(sum(card.isVisible() for card in self.page._cards), 36)
+
+    def test_columns_recalculate_when_window_grows(self) -> None:
+        from dlmm.ui.widgets import ModCard
+
+        self.page._append_records(self.records)
+        self._wait(120)
+        narrow = self.page._layout_cols
+
+        self.page.resize(1700, 900)
+        self._wait(200)
+        wide = self.page._layout_cols
+
+        self.assertGreater(wide, narrow)
+        self.assertEqual(self.page._grid.count(), len(self.records))
+        # Ни одна карточка не должна стать отдельным окном при перестройке.
+        self.assertEqual(
+            [w for w in self.app.topLevelWidgets() if isinstance(w, ModCard)], []
+        )
+
+    def test_search_hides_and_restores_cards(self) -> None:
+        self.page._append_records(self.records)
+        self.page._search.setText("Mod 3")
+        self._wait(20)
+
+        visible = [card for card in self.page._cards if card.isVisible()]
+        expected = [
+            card
+            for card in self.page._cards
+            if "mod 3" in card.record.name.casefold()
+        ]
+        self.assertEqual(visible, expected)
+        self.assertEqual(self.page._grid.count(), len(expected))
+
+        self.page._search.clear()
+        self._wait(20)
+        self.assertEqual(self.page._grid.count(), len(self.records))
+
+
+if __name__ == "__main__":
+    unittest.main()

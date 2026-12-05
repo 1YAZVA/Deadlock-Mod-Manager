@@ -17,10 +17,15 @@ except ImportError:  # pragma: no cover — PyQt6 не установлен
 @unittest.skipIf(QApplication is None, "PyQt6 не установлен")
 class SingleInstanceTests(unittest.TestCase):
     def setUp(self) -> None:
-        from dlmm.config import APP_ID
+        from dlmm import main as dlmm_main
 
         self.app = QApplication.instance() or QApplication(["test"])
-        self.server_name = APP_ID
+        # Уникальное имя канала: иначе тест может подключиться к реально
+        # запущенному менеджеру вместо тестового сервера.
+        self._main = dlmm_main
+        self._old_app_id = dlmm_main.APP_ID
+        self.server_name = f"{self._old_app_id}.test.{os.getpid()}"
+        dlmm_main.APP_ID = self.server_name
         QLocalServer.removeServer(self.server_name)
         self.server = QLocalServer()
         self.assertTrue(self.server.listen(self.server_name))
@@ -28,6 +33,7 @@ class SingleInstanceTests(unittest.TestCase):
     def tearDown(self) -> None:
         self.server.close()
         QLocalServer.removeServer(self.server_name)
+        self._main.APP_ID = self._old_app_id
 
     def test_url_is_forwarded_to_running_instance(self) -> None:
         from PyQt6.QtCore import QTimer

@@ -5,7 +5,7 @@ from __future__ import annotations
 import time
 from pathlib import Path
 
-from PyQt6.QtCore import Qt, QTimer, QUrl, pyqtSignal
+from PyQt6.QtCore import QEvent, Qt, QTimer, QUrl, pyqtSignal
 from PyQt6.QtGui import QPixmap
 from PyQt6.QtNetwork import (
     QNetworkAccessManager,
@@ -77,6 +77,10 @@ class ModsPage(QWidget):
         self._mods = mods
 
         self._cards: list[ModCard] = []
+        # Текущая раскладка: сколько колонок и какие карточки видимы. Нужна,
+        # чтобы не перестраивать всю сетку на каждый пиксель изменения размера.
+        self._layout_cols = 0
+        self._layout_visible: list[ModCard] = []
         self._page = 0            # последняя загруженная страница каталога
         self._total = 0
         self._loader: CatalogLoader | None = None
@@ -218,10 +222,20 @@ class ModsPage(QWidget):
         self._grid = QGridLayout(self._grid_holder)
         self._grid.setContentsMargins(0, 0, 0, 0)
         self._grid.setSpacing(14)
-        scroll = QScrollArea()
-        scroll.setWidgetResizable(True)
-        scroll.setWidget(self._grid_holder)
-        root.addWidget(scroll, 1)
+        self._scroll = QScrollArea()
+        self._scroll.setWidgetResizable(True)
+        self._scroll.setWidget(self._grid_holder)
+
+        self._relayout_timer = QTimer(self)
+        self._relayout_timer.setSingleShot(True)
+        self._relayout_timer.setInterval(60)
+        self._relayout_timer.timeout.connect(self._relayout)
+
+        # Ширина вьюпорта меняется после изменения размера окна; ловим это
+        # событие и пересчитываем колонки с небольшой задержкой, а не на
+        # каждый кадр перетаскивания рамки.
+        self._scroll.viewport().installEventFilter(self)
+        root.addWidget(self._scroll, 1)
 
         # --- низ: счётчик + «загрузить ещё»
         bottom = QHBoxLayout()
@@ -267,7 +281,7 @@ class ModsPage(QWidget):
         self._search_query = ""
         self._search_page = 0
         self._no_more = False
-        self._cards.clear()
+        self._clear_cards()
         self._page = 0
         self._total = 0
         self._relayout()
@@ -488,7 +502,7 @@ class ModsPage(QWidget):
         self._search_page = 0
         self._no_more = False
         self._total = 0
-        self._cards.clear()
+        self._clear_cards()
         self._relayout()
         self._fetch()
 
@@ -677,23 +691,61 @@ class ModsPage(QWidget):
         return result
 
     def _columns(self) -> int:
-        width = self._grid_holder.width() or max(0, self.width() - 40)
-        return max(1, int(width) // (ModCard.CARD_W + 14))
+        """Сколько карточек влезает в текущую ширину вьюпорта."""
+        spacing = max(0, self._grid.horizontalSpacing())
+        width = self._scroll.viewport().width()
+        if width <= 0:
+            # До первого показа окна вьюпорт ещё не имеет размера.
+            width = max(0, self.width() - 40)
+        return max(1, (width + spacing) // (ModCard.CARD_W + spacing))
 
-    def _relayout(self) -> None:
+    def _schedule_relayout(self) -> None:
+        """Отложенная перестройка сетки при изменении размера окна."""
+        self._relayout_timer.start()
+
+    def eventFilter(self, obj, event):  # noqa: N802 (Qt API)
+        if obj is self._scroll.viewport() and event.type() == QEvent.Type.Resize:
+            self._schedule_relayout()
+        return super().eventFilter(obj, event)
+
+    def _clear_cards(self) -> None:
+        """Убирает старые карточки из сетки и освобождает их."""
         grid = self._grid
         while grid.count():
             item = grid.takeAt(0)
             widget = item.widget()
             if widget is not None:
                 widget.hide()
+                widget.deleteLater()
+        self._cards.clear()
+        self._layout_cols = 0
+        self._layout_visible = []
+
+    def _relayout(self) -> None:
+        grid = self._grid
+        cards = self._visible_cards()
+        cols = self._columns()
+        # Пересобираем сетку только если изменилось число колонок или набор
+        # карточек. Иначе при каждом событии resize карточки дёргались бы.
+        if cols == self._layout_cols and cards == self._layout_visible:
+            return
+        self._layout_cols = cols
+        # Именно копия: _visible_cards() может вернуть сам список _cards, и
+        # иначе при добавлении новых карточек «снимок» менялся бы вместе с ним.
+        self._layout_visible = list(cards)
+
+        while grid.count():
+            grid.takeAt(0)
         for r in range(grid.rowCount()):
             grid.setRowStretch(r, 0)
         for c in range(grid.columnCount()):
             grid.setColumnStretch(c, 0)
 
-        cards = self._visible_cards()
-        cols = self._columns()
+        visible = {id(card) for card in cards}
+        for card in self._cards:
+            if id(card) not in visible:
+                card.hide()
+
         for i, card in enumerate(cards):
             # Сначала добавляем в layout (виджет получает родителя), и только
             # потом показываем. Иначе карточка без родителя на миг становится
@@ -707,12 +759,16 @@ class ModsPage(QWidget):
             )
             card.show()
         rows = (len(cards) + cols - 1) // cols
-        grid.setColumnStretch(cols, 1)
-        grid.setRowStretch(rows, 1)
+        # Равномерно распределяем свободное место между колонками, чтобы
+        # справа не оставалась одна большая пустая полоса.
+        for c in range(cols):
+            grid.setColumnStretch(c, 1)
+        if rows:
+            grid.setRowStretch(rows, 1)
 
     def resizeEvent(self, event) -> None:  # noqa: N802 (Qt API)
         super().resizeEvent(event)
-        self._relayout()
+        self._schedule_relayout()
 
     # -------------------------------------------------------------- превью
     def _load_preview(self, card: ModCard) -> None:
@@ -736,7 +792,12 @@ class ModsPage(QWidget):
             return
         pixmap = QPixmap()
         if pixmap.loadFromData(data):
-            card.set_preview(pixmap)
+            try:
+                card.set_preview(pixmap)
+            except RuntimeError:
+                # Карточку уже убрали при смене фильтра/обновлении каталога,
+                # а ответ сети пришёл позже.
+                pass
 
     # ------------------------------------------------------------ установка
     def _on_install_clicked(self, record: ModRecord) -> None:
