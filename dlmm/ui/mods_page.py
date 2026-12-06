@@ -1002,6 +1002,13 @@ class ModsPage(QWidget):
             "file_id": file_item.file_id,
             "installed_at": time.strftime("%Y-%m-%d %H:%M"),
         }
+        if steam.is_game_running(self._settings.game_process_name):
+            QMessageBox.warning(
+                self,
+                "Deadlock запущен",
+                "Игра сейчас запущена. Мод установится, но чтобы он появился "
+                "в игре, её нужно перезапустить.",
+            )
         try:
             installed = self._mods.install_download(path, meta)
         except ModError as exc:
@@ -1016,6 +1023,12 @@ class ModsPage(QWidget):
         names = "\n".join(item.file_name for item in installed[:8])
         if len(installed) > 8:
             names += f"\n…и ещё {len(installed) - 8}"
+        multi_note = (
+            "\n\nМод состоит из нескольких VPK — в «Установленных» он показан "
+            "одной строкой и включается/удаляется целиком."
+            if len(installed) > 1
+            else ""
+        )
         # Steam заменяет gameinfo.gi при обновлениях — без строки
         # citadel/addons установленный мод просто не загрузится.
         try:
@@ -1030,8 +1043,8 @@ class ModsPage(QWidget):
         QMessageBox.information(
             self,
             "Установка завершена",
-            f"Мод установлен ({len(installed)} файл(ов)):\n{names}\n\n"
-            f"Папка: {installed[0].path.parent}{search_note}",
+            f"Мод установлен ({len(installed)} набор(ов) VPK):\n{names}\n\n"
+            f"Папка: {installed[0].path.parent}{multi_note}{search_note}",
         )
         self._mark_installed(record.mod_id)
         self.installed_changed.emit()

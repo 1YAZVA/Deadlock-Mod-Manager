@@ -60,7 +60,7 @@ class SettingsPage(QWidget):
         # --- путь к игре
         game_path_row = QHBoxLayout()
         self._game_path_edit = QLineEdit(settings.game_path)
-        self._game_path_edit.setPlaceholderText(r"C:\Program Files (x86)\Steam\steamapps\common\Citadel")
+        self._game_path_edit.setPlaceholderText(r"C:\Program Files (x86)\Steam\steamapps\common\Deadlock")
         browse_btn = QPushButton("Обзор…")
         browse_btn.clicked.connect(self._browse_game_path)
         detect_btn = QPushButton("Найти автоматически")
@@ -160,7 +160,7 @@ class SettingsPage(QWidget):
         current = self._game_path_edit.text().strip()
         start = current if current and Path(current).exists() else str(Path.home())
         chosen = QFileDialog.getExistingDirectory(
-            self, "Выберите папку игры (steamapps/common/Citadel)", start
+            self, "Выберите папку игры (steamapps/common/Deadlock)", start
         )
         if chosen:
             self._game_path_edit.setText(chosen)

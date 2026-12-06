@@ -36,7 +36,7 @@ MOD_SORTS = (
     ("Обновлённые", "Generic_LatestModified"),
 )
 
-DEFAULT_GAME_DIR_NAME = "Citadel"            # steamapps/common/Citadel
+DEFAULT_GAME_DIR_NAME = "Deadlock"            # steamapps/common/Deadlock
 DEFAULT_PROCESS_NAME = "citadel.exe"         # процесс игры для Vanilla-режима
 ADDONS_SUBPATH = Path("game") / "citadel" / "addons"  # куда кладутся .vpk
 
@@ -87,7 +87,7 @@ class Settings:
     """Настройки, сохраняемые в config.json."""
 
     # Пути и интеграция
-    game_path: str = ""                          # каталог игры (steamapps/common/Citadel)
+    game_path: str = ""                          # каталог игры (steamapps/common/Deadlock)
     game_process_name: str = DEFAULT_PROCESS_NAME
     api_base_url: str = "https://gamebanana.com/apiv11"
     download_mirror: str = ""                    # зеркало CDN (пусто = официальный)

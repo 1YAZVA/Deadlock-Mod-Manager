@@ -111,9 +111,16 @@ class InstalledPage(QWidget):
         self._delete_btn.clicked.connect(self._delete_selected)
         self._folder_btn = QPushButton("Открыть папку модов")
         self._folder_btn.clicked.connect(self._open_folder)
+        self._repair_btn = QPushButton("Починить названия")
+        self._repair_btn.setToolTip(
+            "Игра читает только pak01_dir.vpk … pak99_dir.vpk. "
+            "Кнопка переименует остальные файлы в правильные имена."
+        )
+        self._repair_btn.clicked.connect(self._repair_names)
         toolbar.addWidget(self._toggle_btn)
         toolbar.addWidget(self._delete_btn)
         toolbar.addWidget(self._folder_btn)
+        toolbar.addWidget(self._repair_btn)
         toolbar.addStretch(1)
         root.addLayout(toolbar)
 
@@ -149,20 +156,27 @@ class InstalledPage(QWidget):
         for row, mod in enumerate(mods):
             name_item = QTableWidgetItem(mod.mod_name or mod.file_name)
             name_item.setData(_ROLE_MOD, mod)
-            if mod.file_name != (mod.mod_name or "") and mod.mod_name:
-                name_item.setToolTip(mod.file_name)
+            files = mod.file_names or [mod.file_name]
+            name_item.setToolTip(
+                "Файлы: " + ", ".join(files)
+                if len(files) > 1
+                else f"Файл: {mod.file_name}"
+            )
             self._table.setItem(row, 0, name_item)
             self._icon_items[mod.file_name] = name_item
             self._apply_row_icon(mod, name_item)
             self._table.setItem(row, 1, QTableWidgetItem(mod.author or "—"))
             self._table.setItem(row, 2, QTableWidgetItem(human_size(mod.size)))
-            status_item = QTableWidgetItem("Включён" if mod.enabled else "Отключён")
+            status = "Включён" if mod.enabled else "Отключён"
+            if len(files) > 1:
+                status += f" · файлов: {len(files)}"
+            status_item = QTableWidgetItem(status)
             status_item.setForeground(
                 QColor(OK if mod.enabled else DIM)
             )
             self._table.setItem(row, 3, status_item)
 
-        self._count_label.setText(f"Всего: {len(mods)}")
+        self._count_label.setText(f"Модов: {len(mods)}")
         needs_fix = bool(mods) and self._mods.mods_search_path_enabled() is False
         self._fix_bar.setVisible(needs_fix)
         if needs_fix:
@@ -180,6 +194,12 @@ class InstalledPage(QWidget):
                 "Путь к игре не похож на Deadlock (нет game/citadel). "
                 "Проверьте папку на странице «Настройки»."
             )
+        elif self._mods.has_noncanonical_slots():
+            self._hint_label.setText(
+                "Есть моды с именами, которые игра игнорирует. Она читает "
+                "только pak01_dir.vpk … pak99_dir.vpk — нажмите "
+                "«Починить названия»."
+            )
         elif not mods:
             self._hint_label.setText(
                 "Моды не установлены. Откройте «Каталог модов» и нажмите "
@@ -187,8 +207,9 @@ class InstalledPage(QWidget):
             )
         else:
             self._hint_label.setText(
-                "Файлы лежат в game/citadel/addons. «Отключён» = переименован "
-                "в .vpk.off и не загружается игрой."
+                "Файлы лежат в game/citadel/addons и называются pakNN_dir.vpk. "
+                "«Отключён» = переименован в .vpk.off и не загружается игрой. "
+                "Мод из нескольких VPK показан одной строкой."
             )
         self._update_buttons()
 
@@ -369,8 +390,10 @@ class InstalledPage(QWidget):
         mod = self._selected()
         if mod is None:
             return
+        enabled = not mod.enabled
         try:
-            self._mods.set_enabled(mod.file_name, not mod.enabled)
+            for name in mod.file_names or [mod.file_name]:
+                self._mods.set_enabled(name, enabled)
         except ModError as exc:
             QMessageBox.warning(self, "Не удалось переключить мод", str(exc))
         self.refresh()
@@ -380,18 +403,47 @@ class InstalledPage(QWidget):
         mod = self._selected()
         if mod is None:
             return
+        files = mod.file_names or [mod.file_name]
+        extra = f"\nФайлов в моде: {len(files)}." if len(files) > 1 else ""
         answer = QMessageBox.question(
             self,
             "Удаление мода",
-            f"Удалить «{mod.mod_name or mod.file_name}» из папки модов?",
+            f"Удалить «{mod.mod_name or mod.file_name}» из папки модов?{extra}",
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
         )
         if answer != QMessageBox.StandardButton.Yes:
             return
         try:
-            self._mods.delete(mod.file_name)
+            for name in files:
+                self._mods.delete(name)
         except ModError as exc:
             QMessageBox.warning(self, "Не удалось удалить", str(exc))
+        self.refresh()
+        self.changed.emit()
+
+    def _repair_names(self) -> None:
+        """Переименовывает файлы модов в pakNN_dir.vpk, которые читает игра."""
+        try:
+            renamed = self._mods.normalize_slots()
+        except ModError as exc:
+            QMessageBox.warning(self, "Не удалось переименовать", str(exc))
+            return
+        if renamed:
+            lines = "\n".join(f"• {old} → {new}" for old, new in renamed[:12])
+            if len(renamed) > 12:
+                lines += f"\n…и ещё {len(renamed) - 12}"
+            QMessageBox.information(
+                self,
+                "Готово",
+                "Файлы переименованы в формат, который читает игра "
+                "(pakNN_dir.vpk):\n\n" + lines,
+            )
+        else:
+            QMessageBox.information(
+                self,
+                "Готово",
+                "Все моды уже названы правильно (pakNN_dir.vpk).",
+            )
         self.refresh()
         self.changed.emit()
 

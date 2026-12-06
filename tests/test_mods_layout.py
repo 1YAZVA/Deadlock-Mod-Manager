@@ -160,6 +160,9 @@ class ModsLayoutTests(unittest.TestCase):
             def mods_search_path_enabled(self) -> bool:
                 return True
 
+            def has_noncanonical_slots(self) -> bool:
+                return False
+
             @property
             def addons_dir(self):
                 return None
@@ -177,6 +180,40 @@ class ModsLayoutTests(unittest.TestCase):
         # Для мода без обложки рисуется заглушка с буквой.
         self.assertFalse(second.icon().isNull())
         self.assertEqual(set(page._icon_items), {"yamato.vpk", "manual.vpk"})
+        page.deleteLater()
+
+    def test_installed_page_shows_grouped_mod_as_one_row(self) -> None:
+        from pathlib import Path
+        from types import SimpleNamespace
+
+        from dlmm.core.mods import InstalledMod
+        from dlmm.ui.installed_page import InstalledPage
+
+        class _GroupedMods:
+            def list_installed(self):
+                return [
+                    InstalledMod(
+                        file_name="pak03_dir.vpk",
+                        path=Path("pak03_dir.vpk"),
+                        size=30,
+                        enabled=True,
+                        mod_name="Glorpy",
+                        file_names=["pak03_dir.vpk", "pak06_dir.vpk"],
+                    )
+                ]
+
+            def mods_search_path_enabled(self) -> bool:
+                return True
+
+            def has_noncanonical_slots(self) -> bool:
+                return False
+
+        page = InstalledPage(SimpleNamespace(game_path=""), _GroupedMods(), None)
+        page.refresh()
+        self.assertEqual(page._table.rowCount(), 1)
+        self.assertEqual(page._count_label.text(), "Модов: 1")
+        self.assertIn("файлов: 2", page._table.item(0, 3).text())
+        self.assertIn("pak06_dir.vpk", page._table.item(0, 0).toolTip())
         page.deleteLater()
 
     def test_search_hides_and_restores_cards(self) -> None:

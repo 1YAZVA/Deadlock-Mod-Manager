@@ -309,7 +309,7 @@ class MainWindow(QMainWindow):
             "Путь к игре",
             "Не удалось определить путь к Deadlock.\n\n"
             "Откройте «Настройки» и укажите папку игры вручную "
-            "(steamapps/common/Citadel).",
+            "(steamapps/common/Deadlock).",
         )
         self._switch_page(2)
         return False

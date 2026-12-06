@@ -151,11 +151,68 @@ class ModManagerTests(AppDataMixin):
             zf.writestr("folder/pak07_000.vpk", b"chunk")
 
         installed = manager.install_download(archive, {"mod_id": 7})
-        self.assertEqual(len(installed), 2)
+        self.assertEqual(len(installed), 1)
+        self.assertEqual(installed[0].file_name, "pak07_dir.vpk")
         mods = manager.list_installed()
         self.assertEqual([m.file_name for m in mods], ["pak07_dir.vpk"])
+        # Части набора лежат рядом с dir-файлом.
+        addons = manager.addons_dir
+        self.assertTrue((addons / "pak07_000.vpk").exists())
 
         manager.delete("pak07_dir.vpk")
+        self.assertEqual(manager.list_installed(), [])
+
+    def test_noncanonical_name_becomes_paknn(self) -> None:
+        """Игра игнорирует имена вроде yamato.vpk — ставим их как pakNN_dir.vpk."""
+        settings = self.make_game()
+        manager = ModManager(settings)
+        source = self.root / "yamato.vpk"
+        source.write_bytes(b"vpk-data")
+
+        installed = manager.install_vpk(source, {"mod_id": 1})
+        self.assertEqual(installed.file_name, "pak01_dir.vpk")
+        self.assertTrue((manager.addons_dir / "pak01_dir.vpk").exists())
+        self.assertFalse((manager.addons_dir / "yamato.vpk").exists())
+        self.assertEqual(manager.list_installed()[0].file_name, "pak01_dir.vpk")
+
+    def test_repair_names_renames_existing_files(self) -> None:
+        settings = self.make_game()
+        manager = ModManager(settings)
+        addons = manager.addons_dir
+        addons.mkdir(parents=True)
+        (addons / "cool_skin.vpk").write_bytes(b"a")
+        (addons / "yamato.vpk").write_bytes(b"b")
+        (addons / "pak1_dir.vpk").write_bytes(b"c")  # одна цифра — тоже неверно
+
+        self.assertTrue(manager.has_noncanonical_slots())
+        renamed = manager.normalize_slots()
+        self.assertEqual(len(renamed), 3)
+        self.assertFalse(manager.has_noncanonical_slots())
+        names = sorted(m.file_name for m in manager.list_installed())
+        self.assertEqual(names, ["pak01_dir.vpk", "pak02_dir.vpk", "pak03_dir.vpk"])
+
+    def test_multi_set_archive_is_one_installed_mod(self) -> None:
+        """Один мод из pak03_dir + pak06_dir — одна строка, а не два мода."""
+        settings = self.make_game()
+        manager = ModManager(settings)
+        archive = self.root / "glorpy.zip"
+        with zipfile.ZipFile(archive, "w") as zf:
+            zf.writestr("pak03_dir.vpk", b"viscous")
+            zf.writestr("pak03_000.vpk", b"chunk")
+            zf.writestr("pak06_dir.vpk", b"soul")
+        installed = manager.install_download(
+            archive, {"mod_id": 55, "file_id": 9, "mod_name": "Glorpy"}
+        )
+        self.assertEqual(len(installed), 2)
+
+        mods = manager.list_installed()
+        self.assertEqual(len(mods), 1)
+        self.assertEqual(mods[0].mod_name, "Glorpy")
+        self.assertEqual(mods[0].file_names, ["pak03_dir.vpk", "pak06_dir.vpk"])
+        self.assertTrue(mods[0].enabled)
+
+        for name in mods[0].file_names:
+            manager.delete(name)
         self.assertEqual(manager.list_installed(), [])
 
     def test_zip_without_vpk_raises(self) -> None:
@@ -233,21 +290,87 @@ class ModManagerTests(AppDataMixin):
         self.assertFalse((addons / "pak07_001.vpk").exists())
         self.assertEqual(len(manager.list_installed()), 1)
 
-    def test_canonical_vpk_conflict_between_mods(self) -> None:
+    def test_same_filename_gets_free_slot_instead_of_conflict(self) -> None:
+        """Два мода с именем pak09 не конфликтуют: второй получает свой слот."""
         settings = self.make_game()
         manager = ModManager(settings)
         source = self.root / "pak09_dir.vpk"
         source.write_bytes(b"mod-a")
         manager.install_vpk(source, {"mod_id": 1, "mod_name": "A"})
-        source.write_bytes(b"mod-b")
-        with self.assertRaises(ModError) as ctx:
-            manager.install_vpk(source, {"mod_id": 2, "mod_name": "B"})
-        self.assertIn("занят", str(ctx.exception).lower())
 
-        # Обновление того же мода перезаписывает файл без «(2)».
+        source.write_bytes(b"mod-b")
+        installed_b = manager.install_vpk(source, {"mod_id": 2, "mod_name": "B"})
+        self.assertEqual(installed_b.file_name, "pak01_dir.vpk")
+        names = sorted(m.file_name for m in manager.list_installed())
+        self.assertEqual(names, ["pak01_dir.vpk", "pak09_dir.vpk"])
+
+        # Обновление того же мода сохраняет его слот, а не создаёт третий.
         manager.install_vpk(source, {"mod_id": 1, "mod_name": "A"})
-        names = [m.file_name for m in manager.list_installed()]
-        self.assertEqual(names, ["pak09_dir.vpk"])
+        names = sorted(m.file_name for m in manager.list_installed())
+        self.assertEqual(names, ["pak01_dir.vpk", "pak09_dir.vpk"])
+
+    def test_update_same_mod_keeps_slot_with_different_source_name(self) -> None:
+        """Новая версия мода в другом pakNN не создаёт вторую копию."""
+        settings = self.make_game()
+        manager = ModManager(settings)
+        first = self.root / "pak09_dir.vpk"
+        first.write_bytes(b"v1")
+        manager.install_vpk(first, {"mod_id": 1, "mod_name": "A"})
+
+        update = self.root / "pak05_dir.vpk"
+        update.write_bytes(b"v2")
+        installed = manager.install_vpk(update, {"mod_id": 1, "mod_name": "A"})
+        self.assertEqual(installed.file_name, "pak09_dir.vpk")
+        self.assertEqual(
+            [m.file_name for m in manager.list_installed()], ["pak09_dir.vpk"]
+        )
+
+    def test_update_multiset_mod_removes_stale_sets(self) -> None:
+        settings = self.make_game()
+        manager = ModManager(settings)
+        old = self.root / "old.zip"
+        with zipfile.ZipFile(old, "w") as zf:
+            zf.writestr("pak03_dir.vpk", b"a")
+            zf.writestr("pak06_dir.vpk", b"b")
+        manager.install_download(old, {"mod_id": 55, "mod_name": "Glorpy"})
+        self.assertEqual(len(manager.list_installed()[0].file_names), 2)
+
+        new = self.root / "new.zip"
+        with zipfile.ZipFile(new, "w") as zf:
+            zf.writestr("pak07_dir.vpk", b"c")
+        manager.install_download(new, {"mod_id": 55, "mod_name": "Glorpy"})
+        mods = manager.list_installed()
+        self.assertEqual(len(mods), 1)
+        self.assertEqual(mods[0].file_names, ["pak03_dir.vpk"])
+
+    def test_single_vpk_with_chunks_is_one_set(self) -> None:
+        """cool.vpk + cool_000.vpk — один набор, а не два мода."""
+        settings = self.make_game()
+        manager = ModManager(settings)
+        archive = self.root / "cool.zip"
+        with zipfile.ZipFile(archive, "w") as zf:
+            zf.writestr("cool.vpk", b"dir")
+            zf.writestr("cool_000.vpk", b"chunk")
+
+        installed = manager.install_download(archive, {"mod_id": 3})
+        self.assertEqual(len(installed), 1)
+        addons = manager.addons_dir
+        self.assertTrue((addons / "pak01_dir.vpk").exists())
+        self.assertTrue((addons / "pak01_000.vpk").exists())
+
+    def test_ninety_nine_mod_limit(self) -> None:
+        settings = self.make_game()
+        manager = ModManager(settings)
+        addons = manager.addons_dir
+        addons.mkdir(parents=True)
+        for slot in range(1, 100):
+            (addons / f"pak{slot:02d}_dir.vpk").write_bytes(b"x")
+
+        source = self.root / "new_mod.vpk"
+        source.write_bytes(b"new")
+        with self.assertRaises(ModError) as ctx:
+            manager.install_vpk(source, {"mod_id": 100})
+        self.assertIn("99", str(ctx.exception))
 
     def test_vanilla_roundtrip(self) -> None:
         settings = self.make_game()
@@ -342,6 +465,49 @@ class SteamPathTests(AppDataMixin):
         inner = root / "game" / "citadel"
         self.assertTrue(is_game_dir(inner))
         self.assertEqual(normalize_game_dir(inner), root)
+
+    def _library(self, folder: str) -> tuple[Path, Path]:
+        lib = self.root / "steam"
+        steamapps = lib / "steamapps"
+        game = steamapps / "common" / folder
+        (game / "game" / "citadel").mkdir(parents=True)
+        return lib, game
+
+    def test_find_game_dir_uses_manifest_installdir(self) -> None:
+        from dlmm.core import steam as steam_mod
+
+        lib, game = self._library("Deadlock")
+        (lib / "steamapps" / "appmanifest_1422450.acf").write_text(
+            '"AppState"\n{\n\t"installdir"\t\t"Deadlock"\n}\n',
+            encoding="utf-8",
+        )
+        with mock.patch.object(steam_mod, "find_steam_path", return_value=lib):
+            self.assertEqual(steam_mod.find_game_dir(), game)
+
+    def test_find_game_dir_manifest_custom_folder(self) -> None:
+        from dlmm.core import steam as steam_mod
+
+        lib, game = self._library("DeadlockCN")
+        (lib / "steamapps" / "appmanifest_1422450.acf").write_text(
+            '"AppState"\n{\n\t"installdir"\t\t"DeadlockCN"\n}\n',
+            encoding="utf-8",
+        )
+        with mock.patch.object(steam_mod, "find_steam_path", return_value=lib):
+            self.assertEqual(steam_mod.find_game_dir(), game)
+
+    def test_find_game_dir_falls_back_to_legacy_citadel(self) -> None:
+        from dlmm.core import steam as steam_mod
+
+        lib, game = self._library("Citadel")
+        with mock.patch.object(steam_mod, "find_steam_path", return_value=lib):
+            self.assertEqual(steam_mod.find_game_dir(), game)
+
+    def test_find_game_dir_scans_renamed_folder(self) -> None:
+        from dlmm.core import steam as steam_mod
+
+        lib, game = self._library("MyDeadlockCopy")
+        with mock.patch.object(steam_mod, "find_steam_path", return_value=lib):
+            self.assertEqual(steam_mod.find_game_dir(), game)
 
 
 class GameInfoTests(AppDataMixin):

@@ -4,7 +4,7 @@
 Пути:
   HKCU\\Software\\Valve\\Steam -> SteamPath
   <SteamPath>/steamapps/libraryfolders.vdf -> список библиотек
-  <библиотека>/steamapps/common/Citadel    -> каталог игры
+  <библиотека>/steamapps/common/Deadlock   -> каталог игры
 Моды кладутся в: <игра>/game/citadel/addons/
 """
 from __future__ import annotations
@@ -17,6 +17,7 @@ from pathlib import Path
 from dlmm.config import DEFAULT_GAME_DIR_NAME, STEAM_APPID
 
 _VDF_PATH_RE = re.compile(r'"path"\s+"([^"]+)"', re.IGNORECASE)
+_INSTALLDIR_RE = re.compile(r'"installdir"\s+"([^"]+)"', re.IGNORECASE)
 
 
 def is_windows() -> bool:
@@ -32,9 +33,14 @@ def find_steam_path() -> Path | None:
     except ImportError:
         return None
 
-    for hive in (winreg.HKEY_CURRENT_USER, winreg.HKEY_LOCAL_MACHINE):
+    for hive, subkey in (
+        (winreg.HKEY_CURRENT_USER, r"Software\Valve\Steam"),
+        # 32-битный Steam на 64-битной Windows живёт в WOW6432Node.
+        (winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\WOW6432Node\Valve\Steam"),
+        (winreg.HKEY_LOCAL_MACHINE, r"Software\Valve\Steam"),
+    ):
         try:
-            with winreg.OpenKey(hive, r"Software\Valve\Steam") as key:
+            with winreg.OpenKey(hive, subkey) as key:
                 value, _ = winreg.QueryValueEx(key, "SteamPath")
                 return Path(value.replace("/", "\\"))
         except OSError:
@@ -60,20 +66,55 @@ def get_library_folders(steam_path: Path) -> list[Path]:
     return [lib for lib in libraries if (lib / "steamapps").exists()]
 
 
-def find_game_dir(game_dir_name: str = DEFAULT_GAME_DIR_NAME) -> Path | None:
-    """Ищет каталог Deadlock во всех библиотеках Steam."""
+def _install_dir_from_manifest(steamapps: Path) -> str | None:
+    """Имя папки игры из appmanifest_1422450.acf (Steam хранит там installdir)."""
+    manifest = steamapps / f"appmanifest_{STEAM_APPID}.acf"
+    try:
+        text = manifest.read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        return None
+    match = _INSTALLDIR_RE.search(text)
+    if not match:
+        return None
+    return match.group(1).replace("\\\\", "\\")
+
+
+def find_game_dir(game_dir_name: str | None = None) -> Path | None:
+    """Ищет каталог Deadlock во всех библиотеках Steam.
+
+    Сначала читаем appmanifest (имя папки может быть любым — сейчас Valve
+    ставит игру в ``steamapps/common/Deadlock``), затем пробуем известные
+    имена и, наконец, ищем любую папку с ``game/citadel``.
+    """
     steam = find_steam_path()
     if steam is None:
         return None
+    names = [game_dir_name] if game_dir_name else [DEFAULT_GAME_DIR_NAME, "Citadel"]
     for lib in get_library_folders(steam):
-        candidate = lib / "steamapps" / "common" / game_dir_name
-        if is_game_dir(candidate):
-            return candidate
+        steamapps = lib / "steamapps"
+        common = steamapps / "common"
+        install_dir = _install_dir_from_manifest(steamapps)
+        if install_dir:
+            candidate = common / install_dir
+            if is_game_dir(candidate):
+                return candidate
+        for name in names:
+            if not name:
+                continue
+            candidate = common / name
+            if is_game_dir(candidate):
+                return candidate
+        try:
+            for child in common.iterdir():
+                if child.is_dir() and is_game_dir(child):
+                    return child
+        except OSError:
+            pass
     return None
 
 
 def normalize_game_dir(path: str | Path | None) -> Path | None:
-    """Возвращает корень игры (…/steamapps/common/Citadel) или None.
+    """Возвращает корень игры (…/steamapps/common/Deadlock) или None.
 
     Пользователь может выбрать в проводнике саму Citadel, внутреннюю
     `game/citadel` или папку `addons` — все варианты приводим к корню игры,
