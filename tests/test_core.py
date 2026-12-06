@@ -422,6 +422,12 @@ class SettingsTests(AppDataMixin):
                     "minimize_to_tray": "yes",
                     "check_updates": "yes",
                     "game_path": 123,
+                    "favorites": [
+                        {"mod_id": 7, "name": "ok"},
+                        {"mod_id": "7", "name": "duplicate"},
+                        {"mod_id": "bad"},
+                        "not-a-dict",
+                    ],
                 }
             ),
             encoding="utf-8",
@@ -433,6 +439,8 @@ class SettingsTests(AppDataMixin):
         self.assertTrue(settings.minimize_to_tray)
         self.assertTrue(settings.check_updates)
         self.assertEqual(settings.game_path, "")
+        self.assertEqual(len(settings.favorites), 1)
+        self.assertEqual(settings.favorites[0]["mod_id"], 7)
 
     def test_roundtrip(self) -> None:
         settings = Settings()
@@ -440,12 +448,42 @@ class SettingsTests(AppDataMixin):
         settings.per_page = 7
         settings.window_size = [1200, 800]
         settings.check_updates = False
+        settings.favorites = [
+            {"mod_id": 5, "name": "Favorite", "preview_url": "https://x/p.jpg"}
+        ]
         settings.save()
         loaded = Settings.load()
         self.assertEqual(loaded.game_path, "C:/Games/Citadel")
         self.assertEqual(loaded.per_page, 7)
         self.assertEqual(loaded.window_size, [1200, 800])
         self.assertFalse(loaded.check_updates)
+        self.assertEqual(loaded.favorites[0]["mod_id"], 5)
+
+
+class ModRecordSnapshotTests(unittest.TestCase):
+    def test_record_roundtrip_for_favorites(self) -> None:
+        from dlmm.api.gamebanana import ModRecord, record_from_dict, record_to_dict
+        from dlmm.api.gamebanana import ModRecord as _Record
+
+        record = _Record(
+            mod_id=42,
+            name="G-Man",
+            author="tester",
+            category="Skins",
+            subcategory="Doorman",
+            version="2.2",
+            likes=10,
+            views=20,
+            preview_url="https://x/p.jpg",
+            tags=("a", "b"),
+        )
+        data = record_to_dict(record)
+        restored = record_from_dict(data)
+        self.assertIsInstance(restored, ModRecord)
+        self.assertEqual(restored, record)
+
+        self.assertIsNone(record_from_dict({"mod_id": "bad"}))
+        self.assertIsNone(record_from_dict("not a dict"))
 
 
 class SteamPathTests(AppDataMixin):

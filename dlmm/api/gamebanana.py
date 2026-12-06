@@ -148,6 +148,69 @@ def parse_mmdl_url(text: str) -> tuple[int, int | None] | None:
     return file_id, mod_id
 
 
+def record_to_dict(record: ModRecord) -> dict:
+    """Снимок карточки для «Избранного» (JSON-совместимый словарь)."""
+    return {
+        "mod_id": int(record.mod_id),
+        "name": record.name,
+        "model": record.model,
+        "author": record.author,
+        "category": record.category,
+        "subcategory": record.subcategory,
+        "version": record.version,
+        "likes": int(record.likes),
+        "views": int(record.views),
+        "comments": int(record.comments),
+        "date_added": int(record.date_added),
+        "date_modified": int(record.date_modified),
+        "profile_url": record.profile_url,
+        "preview_url": record.preview_url,
+        "tags": list(record.tags),
+    }
+
+
+def record_from_dict(data: dict) -> ModRecord | None:
+    """Восстанавливает карточку из снимка; None — если запись битая."""
+    if not isinstance(data, dict):
+        return None
+    try:
+        mod_id = int(data.get("mod_id"))
+    except (TypeError, ValueError):
+        return None
+
+    def as_int(key: str) -> int:
+        try:
+            return int(data.get(key) or 0)
+        except (TypeError, ValueError):
+            return 0
+
+    def as_str(key: str) -> str:
+        value = data.get(key)
+        return value if isinstance(value, str) else ""
+
+    tags = data.get("tags")
+    if not isinstance(tags, (list, tuple)):
+        tags = []
+
+    return ModRecord(
+        mod_id=mod_id,
+        name=as_str("name"),
+        model=as_str("model") or "Mod",
+        author=as_str("author"),
+        category=as_str("category"),
+        subcategory=as_str("subcategory"),
+        version=as_str("version"),
+        likes=as_int("likes"),
+        views=as_int("views"),
+        comments=as_int("comments"),
+        date_added=as_int("date_added"),
+        date_modified=as_int("date_modified"),
+        profile_url=as_str("profile_url"),
+        preview_url=as_str("preview_url"),
+        tags=tuple(str(tag) for tag in tags),
+    )
+
+
 class GameBananaClient:
     """HTTP-клиент GameBanana.
 

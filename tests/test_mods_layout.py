@@ -38,6 +38,7 @@ class ModsLayoutTests(unittest.TestCase):
         page_module.ModsPage._load_categories = lambda self: None
 
         self.page = page_module.ModsPage(Settings(), object(), _StubMods())
+        self.page._settings.save = lambda: None  # не трогаем реальный config.json
         self.page.resize(900, 700)
         self.page.show()
         self.records = [
@@ -233,6 +234,154 @@ class ModsLayoutTests(unittest.TestCase):
         self.page._search.clear()
         self._wait(20)
         self.assertEqual(self.page._grid.count(), len(self.records))
+
+    def test_favorite_toggle_filters_catalog(self) -> None:
+        self.page._append_records(self.records[:4])
+        record = self.records[0]
+
+        self.page._on_favorite_toggled(record, True)
+        self.assertIn(record.mod_id, self.page._favorite_ids())
+        card = next(c for c in self.page._cards if c.record.mod_id == record.mod_id)
+        self.assertTrue(card.favorite_btn.isChecked())
+        self.assertIn("Избранное", self.page._fav_btn.text())
+
+        self.page._fav_btn.setChecked(True)
+        self.page._toggle_favorites()
+        self.assertEqual(self.page._grid.count(), 1)
+        self.assertTrue(self.page._count_label.text().startswith("Избранное: 1"))
+
+        self.page._fav_btn.setChecked(False)
+        self.page._toggle_favorites()
+        self.assertEqual(self.page._grid.count(), 4)
+
+    def test_favorite_snapshot_is_shown_without_catalog(self) -> None:
+        from dlmm.api.gamebanana import record_to_dict
+
+        record = self.records[0]
+        self.page._settings.favorites = [record_to_dict(record)]
+        self.page._fav_btn.setChecked(True)
+        self.page._toggle_favorites()
+
+        self.assertEqual(self.page._grid.count(), 1)
+        card = self.page._fav_cards[record.mod_id]
+        self.assertEqual(card.record.name, record.name)
+        self.assertTrue(card.favorite_btn.isChecked())
+
+        self.page._fav_btn.setChecked(False)
+        self.page._toggle_favorites()
+        self.assertEqual(self.page._grid.count(), 0)
+
+    def test_download_dialog_is_modeless(self) -> None:
+        from PyQt6.QtCore import Qt
+
+        from dlmm.ui.widgets import DownloadDialog
+
+        dialog = DownloadDialog(None, "mod.zip")
+        self.assertFalse(dialog.isModal())
+        self.assertEqual(
+            dialog.windowModality(), Qt.WindowModality.NonModal
+        )
+        dialog.deleteLater()
+
+    def test_file_picker_scrolls_and_wraps_long_names(self) -> None:
+        from unittest import mock
+
+        from PyQt6.QtCore import Qt
+        from PyQt6.QtWidgets import QDialog, QListWidget
+
+        from dlmm.api.gamebanana import ModFile
+
+        captured: dict[str, QDialog] = {}
+
+        class _CapturingDialog(QDialog):
+            def __init__(self, parent=None) -> None:
+                super().__init__(parent)
+                captured["dialog"] = self
+
+            def exec(self) -> int:  # не показываем окно в тесте
+                return 0
+
+        files = [
+            ModFile(
+                file_id=i,
+                name=(
+                    "gman-no-hotel-no-voiceines_5426f-very-long-file-name-"
+                    "part-without-any-spaces-" * 4
+                    + f"{i}.7z"
+                ),
+                size=1_234_567 * i,
+                download_url=f"https://example.invalid/{i}",
+                downloads=i,
+            )
+            for i in range(1, 8)
+        ]
+        with mock.patch.object(self._page_module, "QDialog", _CapturingDialog):
+            self.assertIsNone(self.page._choose_file("G-Man", files))
+
+        dialog = captured["dialog"]
+        listing = dialog.findChild(QListWidget)
+        self.assertIsNotNone(listing)
+        self.assertTrue(listing.wordWrap())
+        self.assertEqual(listing.count(), len(files))
+        self.assertEqual(
+            listing.horizontalScrollBarPolicy(),
+            Qt.ScrollBarPolicy.ScrollBarAlwaysOff,
+        )
+        self.assertGreaterEqual(dialog.minimumHeight(), 260)
+        self.assertEqual(listing.item(0).toolTip(), files[0].name)
+        # Невидимые точки переноса дают Qt возможность разорвать длинное имя.
+        self.assertIn("\u200b", listing.item(0).text())
+        dialog.show()
+        listing.doItemsLayout()
+        self.assertGreater(listing.sizeHintForRow(0), 24)
+        dialog.close()
+        dialog.deleteLater()
+
+    def test_installed_status_checkbox_toggles_mod(self) -> None:
+        from pathlib import Path
+        from types import SimpleNamespace
+
+        from PyQt6.QtCore import Qt
+
+        from dlmm.core.mods import InstalledMod
+        from dlmm.ui.installed_page import InstalledPage
+
+        class _ToggleMods:
+            def __init__(self) -> None:
+                self.calls: list[tuple[str, bool]] = []
+
+            def list_installed(self):
+                return [
+                    InstalledMod(
+                        file_name="pak03_dir.vpk",
+                        path=Path("pak03_dir.vpk"),
+                        size=30,
+                        enabled=True,
+                        mod_name="Glorpy",
+                        file_names=["pak03_dir.vpk", "pak06_dir.vpk"],
+                    )
+                ]
+
+            def mods_search_path_enabled(self) -> bool:
+                return True
+
+            def has_noncanonical_slots(self) -> bool:
+                return False
+
+            def set_enabled(self, name: str, enabled: bool) -> None:
+                self.calls.append((name, enabled))
+
+        mods = _ToggleMods()
+        page = InstalledPage(SimpleNamespace(game_path=""), mods, None)
+        page.refresh()
+        item = page._table.item(0, 3)
+        self.assertEqual(item.checkState(), Qt.CheckState.Checked)
+        item.setCheckState(Qt.CheckState.Unchecked)
+        self._wait(30)
+
+        self.assertIn(("pak03_dir.vpk", False), mods.calls)
+        self.assertIn(("pak06_dir.vpk", False), mods.calls)
+        page.deleteLater()
 
 
 if __name__ == "__main__":

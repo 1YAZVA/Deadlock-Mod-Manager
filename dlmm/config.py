@@ -101,6 +101,9 @@ class Settings:
 
     # Каталог
     per_page: int = 24                           # записей GameBanana на страницу
+    # Избранные моды: снимки записей каталога, чтобы они были видны даже
+    # после перезапуска и вне загруженных страниц.
+    favorites: list[dict] = field(default_factory=list)
 
     # Окно
     window_size: list[int] = field(default_factory=lambda: [1180, 760])
@@ -140,6 +143,24 @@ class Settings:
             self.vanilla_watch_timeout, 180, 30, 3600
         )
         self.per_page = _as_int(self.per_page, 24, 1, 48)
+
+        favorites = self.favorites
+        if not isinstance(favorites, list):
+            favorites = []
+        clean: list[dict] = []
+        seen: set[int] = set()
+        for item in favorites:
+            if not isinstance(item, dict):
+                continue
+            try:
+                mod_id = int(item.get("mod_id"))
+            except (TypeError, ValueError):
+                continue
+            if mod_id in seen:
+                continue
+            seen.add(mod_id)
+            clean.append(dict(item))
+        self.favorites = clean
 
         size = self.window_size
         if (

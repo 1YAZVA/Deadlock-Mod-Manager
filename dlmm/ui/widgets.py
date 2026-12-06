@@ -122,6 +122,7 @@ class ModCard(QFrame):
     """Карточка мода в каталоге: превью, категория, автор, статистика, кнопка."""
 
     install_requested = pyqtSignal(object)  # ModRecord
+    favorite_toggled = pyqtSignal(object, bool)  # ModRecord, в избранном ли
 
     # Карточка подстраивается под ширину колонки (см. set_card_width), чтобы
     # плитки занимали всю ширину каталога, а обложки были крупнее.
@@ -158,6 +159,14 @@ class ModCard(QFrame):
         self.badge_label.setToolTip(category)
         top.addWidget(self.badge_label)
         top.addStretch(1)
+        self.favorite_btn = QPushButton("☆")
+        self.favorite_btn.setObjectName("favStar")
+        self.favorite_btn.setCheckable(True)
+        self.favorite_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.favorite_btn.setFixedWidth(28)
+        self.favorite_btn.setToolTip("Добавить в избранное")
+        self.favorite_btn.toggled.connect(self._on_favorite_toggled)
+        top.addWidget(self.favorite_btn)
         if record.version:
             version = record.version
             version_label = QLabel(
@@ -224,6 +233,21 @@ class ModCard(QFrame):
         self.preview.setFixedSize(preview_w, preview_h)
 
     # ------------------------------------------------------------- состояние
+    def set_favorite(self, favorite: bool) -> None:
+        """Показывает звёздочку, не порождая повторный сигнал."""
+        favorite = bool(favorite)
+        self.favorite_btn.blockSignals(True)
+        self.favorite_btn.setChecked(favorite)
+        self.favorite_btn.setText("★" if favorite else "☆")
+        self.favorite_btn.setToolTip(
+            "Убрать из избранного" if favorite else "Добавить в избранное"
+        )
+        self.favorite_btn.blockSignals(False)
+
+    def _on_favorite_toggled(self, checked: bool) -> None:
+        self.set_favorite(checked)
+        self.favorite_toggled.emit(self.record, bool(checked))
+
     def set_installed(self, installed: bool) -> None:
         self._installed = installed
         if installed:
@@ -271,7 +295,9 @@ class DownloadDialog(QDialog):
     def __init__(self, parent: QWidget | None, file_name: str) -> None:
         super().__init__(parent)
         self.setWindowTitle("Скачивание мода")
-        self.setModal(True)
+        # Не блокируем каталог: пока файл качается, можно открыть другой мод.
+        self.setModal(False)
+        self.setWindowModality(Qt.WindowModality.NonModal)
         self.setFixedWidth(420)
         self._cancelled = False
         self._last_time = time.monotonic()

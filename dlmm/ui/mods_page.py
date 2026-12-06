@@ -5,7 +5,7 @@ from __future__ import annotations
 import time
 from pathlib import Path
 
-from PyQt6.QtCore import QEvent, Qt, QTimer, QUrl, pyqtSignal
+from PyQt6.QtCore import QEvent, QRect, QSize, Qt, QTimer, QUrl, pyqtSignal
 from PyQt6.QtGui import QPixmap
 from PyQt6.QtNetwork import (
     QNetworkAccessManager,
@@ -14,15 +14,20 @@ from PyQt6.QtNetwork import (
     QNetworkRequest,
 )
 from PyQt6.QtWidgets import (
+    QAbstractItemView,
     QDialog,
     QFrame,
     QGridLayout,
     QHBoxLayout,
     QLabel,
     QLineEdit,
+    QListWidget,
+    QListWidgetItem,
+    QListView,
     QMessageBox,
     QPushButton,
     QScrollArea,
+    QStyledItemDelegate,
     QVBoxLayout,
     QWidget,
 )
@@ -33,6 +38,8 @@ from dlmm.api.gamebanana import (
     ModFile,
     ModRecord,
     parse_mmdl_url,
+    record_from_dict,
+    record_to_dict,
     safe_filename,
 )
 from dlmm.config import MOD_CATEGORIES, MOD_SORTS, app_data_dir
@@ -65,6 +72,47 @@ def _plural(count: int, one: str, few: str, many: str) -> str:
     return many
 
 
+_ZWSP = "\u200b"  # невидимый пробел: даёт Qt точку переноса строки
+
+
+def _soft_wrap(text: str, step: int = 24) -> str:
+    """Расставляет невидимые точки переноса в очень длинных именах.
+
+    Имена файлов на GameBanana часто идут одним «словом» из десятков
+    символов. Без точек переноса Qt не умеет разрывать такое слово, и оно
+    обрезается. Сами символы невидимы, а всплывающая подсказка показывает
+    исходное имя без них.
+    """
+    out: list[str] = []
+    run = 0
+    for ch in text:
+        out.append(ch)
+        run += 1
+        if ch in "_-/." or run >= step:
+            out.append(_ZWSP)
+            run = 0
+    return "".join(out)
+
+
+class _WrappingItemDelegate(QStyledItemDelegate):
+    """Строка списка переносит длинный текст и растёт по высоте."""
+
+    def __init__(self, view: QListWidget) -> None:
+        super().__init__(view)
+        self._view = view
+
+    def sizeHint(self, option, index) -> QSize:  # noqa: N802 (Qt API)
+        text = index.data(Qt.ItemDataRole.DisplayRole) or ""
+        width = max(120, self._view.viewport().width() - 12)
+        metrics = option.fontMetrics
+        rect = metrics.boundingRect(
+            QRect(0, 0, width, 10000),
+            int(Qt.TextFlag.TextWordWrap),
+            text,
+        )
+        return QSize(width, max(24, rect.height() + 8))
+
+
 class ModsPage(QWidget):
     """Каталог модов Deadlock с GameBanana (Game ID 20948)."""
 
@@ -92,12 +140,14 @@ class ModsPage(QWidget):
         self._pending_search: str | None = None
         self._pending_refresh = False
         self._no_more = False
-        self._profile_worker: ApiWorker | None = None
-        self._profile_record: ModRecord | None = None
-        self._download_worker: DownloadWorker | None = None
-        self._download_dialog: DownloadDialog | None = None
-        self._download_ctx: tuple[ModRecord, dict, ModFile] | None = None
-        self._pending_file_id: int | None = None  # для установки по ссылке 1-клик
+        self._profile_workers: dict[int, ApiWorker] = {}
+        self._downloads: dict[int, dict] = {}
+        self._download_seq = 0
+        self._favorites_only = False
+        self._fav_cards: dict[int, ModCard] = {}
+        self._notify_seq = 0
+        self._choosing = False
+        self._pending_choose: list[tuple[ModRecord, dict]] = []
 
         # --- фильтры каталога (как на deadlockru.ru)
         self._sort = MOD_SORTS[0][1]
@@ -175,6 +225,15 @@ class ModsPage(QWidget):
             self._sort_buttons[alias] = btn
             sort_row.addWidget(btn)
         sort_row.addStretch(1)
+        self._fav_btn = QPushButton("★ Избранное")
+        self._fav_btn.setObjectName("chip")
+        self._fav_btn.setCheckable(True)
+        self._fav_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._fav_btn.setToolTip(
+            "Показать только моды, отмеченные звёздочкой на карточке"
+        )
+        self._fav_btn.clicked.connect(self._toggle_favorites)
+        sort_row.addWidget(self._fav_btn)
         self._reset_btn = QPushButton("Сбросить фильтры")
         self._reset_btn.setObjectName("gold")
         self._reset_btn.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -251,6 +310,10 @@ class ModsPage(QWidget):
         self._count_label = QLabel("Загрузка каталога…")
         self._count_label.setObjectName("dim")
         bottom.addWidget(self._count_label)
+        self._notify_label = QLabel()
+        self._notify_label.setObjectName("dim")
+        self._notify_label.setWordWrap(True)
+        bottom.addWidget(self._notify_label, 1)
         bottom.addStretch(1)
         self._more_btn = QPushButton("Загрузить ещё")
         self._more_btn.clicked.connect(self._fetch)
@@ -299,7 +362,11 @@ class ModsPage(QWidget):
 
     # ------------------------------------------------------------- фильтры
     def _clear_search_mode(self) -> None:
-        """Выход из глобального поиска при выборе фильтра."""
+        """Выход из глобального поиска и «Избранного» при выборе фильтра."""
+        if self._favorites_only:
+            self._favorites_only = False
+            self._fav_btn.setChecked(False)
+            self._clear_favorite_cards()
         if not self._search_mode and not self._search.text():
             return
         self._search.blockSignals(True)
@@ -334,6 +401,9 @@ class ModsPage(QWidget):
 
     def _reset_filters(self) -> None:
         self._clear_search_mode()
+        self._favorites_only = False
+        self._fav_btn.setChecked(False)
+        self._clear_favorite_cards()
         self._sort = MOD_SORTS[0][1]
         self._category_id = None
         self._hero_id = None
@@ -391,9 +461,15 @@ class ModsPage(QWidget):
         active = bool(
             self._category_id
             or self._hero_id
+            or self._favorites_only
             or self._sort != MOD_SORTS[0][1]
         )
         self._reset_btn.setVisible(active)
+        count = len(self._settings.favorites)
+        self._fav_btn.setText(
+            f"★ Избранное  {count}" if count else "★ Избранное"
+        )
+        self._fav_btn.setChecked(self._favorites_only)
 
     def _load_categories(self) -> None:
         if self._categories_worker is not None:
@@ -492,6 +568,12 @@ class ModsPage(QWidget):
             self._error_label.setText("Введите хотя бы 2 символа для поиска.")
             self._error_label.show()
             return
+        if self._favorites_only:
+            # Глобальный поиск ищет по всему каталогу, а не только по избранному.
+            self._favorites_only = False
+            self._fav_btn.setChecked(False)
+            self._clear_favorite_cards()
+            self._sync_filter_buttons()
         # Если каталог ещё грузится, запоминаем запрос и выполним его сразу
         # после завершения текущего запроса — иначе Enter «терялся».
         if (
@@ -618,6 +700,7 @@ class ModsPage(QWidget):
         installed_ids = {
             mod.mod_id for mod in self._mods.list_installed() if mod.mod_id is not None
         }
+        favorite_ids = self._favorite_ids()
         known_ids = {card.record.mod_id for card in self._cards}
         for record in records:
             # При пагинации каталог может «сдвинуться» и отдать уже загруженный мод.
@@ -629,7 +712,9 @@ class ModsPage(QWidget):
                 installed=record.mod_id in installed_ids,
                 parent=self._grid_holder,
             )
+            card.set_favorite(record.mod_id in favorite_ids)
             card.install_requested.connect(self._on_install_clicked)
+            card.favorite_toggled.connect(self._on_favorite_toggled)
             self._cards.append(card)
             if record.preview_url:
                 self._load_preview(card)
@@ -652,6 +737,13 @@ class ModsPage(QWidget):
 
     def _update_counts(self) -> None:
         visible = self._visible_cards()
+        if self._favorites_only:
+            query = self._search.text().strip()
+            text = f"Избранное: {len(visible)}"
+            if query:
+                text += f" · найдено по «{query}»"
+            self._count_label.setText(text)
+            return
         if self._search_mode:
             if self._search.text().strip() and self._search.text().strip() != self._search_query:
                 self._count_label.setText(
@@ -685,16 +777,119 @@ class ModsPage(QWidget):
             self._search_page = 0
             self.refresh()
             return
+        if not self._search.text().strip() and self._favorites_only:
+            self._relayout()
+            self._update_counts()
+            return
         self._relayout()
         self._update_counts()
 
+    # ------------------------------------------------------------ избранное
+    def _favorite_ids(self) -> set[int]:
+        result: set[int] = set()
+        for item in self._settings.favorites:
+            if not isinstance(item, dict):
+                continue
+            try:
+                result.add(int(item.get("mod_id")))
+            except (TypeError, ValueError):
+                continue
+        return result
+
+    def _toggle_favorites(self) -> None:
+        self._favorites_only = bool(self._fav_btn.isChecked())
+        if not self._favorites_only:
+            self._clear_favorite_cards()
+        self._sync_filter_buttons()
+        self._relayout()
+        self._update_counts()
+
+    def _on_favorite_toggled(self, record: ModRecord, favorite: bool) -> None:
+        items = [
+            dict(item)
+            for item in self._settings.favorites
+            if isinstance(item, dict)
+            and str(item.get("mod_id")) != str(record.mod_id)
+        ]
+        if favorite:
+            items.append(record_to_dict(record))
+        self._settings.favorites = items
+        self._settings.save()
+
+        for card in list(self._cards) + list(self._fav_cards.values()):
+            if card.record.mod_id == record.mod_id:
+                card.set_favorite(favorite)
+        if not favorite:
+            card = self._fav_cards.pop(record.mod_id, None)
+            if card is not None and all(card is not c for c in self._cards):
+                card.hide()
+                card.deleteLater()
+
+        self._sync_filter_buttons()
+        if self._favorites_only:
+            self._relayout()
+        self._update_counts()
+
+    def _favorite_cards(self) -> list[ModCard]:
+        """Карточки избранных модов — в том числе вне загруженных страниц."""
+        installed_ids = {
+            mod.mod_id for mod in self._mods.list_installed()
+            if mod.mod_id is not None
+        }
+        loaded = {card.record.mod_id: card for card in self._cards}
+        wanted: list[ModCard] = []
+        for item in self._settings.favorites:
+            record = record_from_dict(item) if isinstance(item, dict) else None
+            if record is None:
+                continue
+            card = loaded.get(record.mod_id) or self._fav_cards.get(record.mod_id)
+            if card is None:
+                card = ModCard(
+                    record,
+                    installed=record.mod_id in installed_ids,
+                    parent=self._grid_holder,
+                )
+                card.install_requested.connect(self._on_install_clicked)
+                card.favorite_toggled.connect(self._on_favorite_toggled)
+                if record.preview_url:
+                    self._load_preview(card)
+                self._fav_cards[record.mod_id] = card
+            elif self._fav_cards.get(record.mod_id) not in (None, card):
+                # Мод загрузился в каталоге — снимок из избранного больше не
+                # нужен, освобождаем его, чтобы не копить скрытые виджеты.
+                stale = self._fav_cards[record.mod_id]
+                if all(stale is not c for c in self._cards):
+                    stale.hide()
+                    stale.deleteLater()
+                self._fav_cards[record.mod_id] = card
+            card.set_favorite(True)
+            wanted.append(card)
+
+        keep = {card.record.mod_id for card in wanted}
+        for mod_id, card in list(self._fav_cards.items()):
+            if mod_id in keep:
+                continue
+            if all(card is not c for c in self._cards):
+                card.hide()
+                card.deleteLater()
+            self._fav_cards.pop(mod_id, None)
+        return wanted
+
+    def _clear_favorite_cards(self) -> None:
+        for card in self._fav_cards.values():
+            if all(card is not c for c in self._cards):
+                card.hide()
+                card.deleteLater()
+        self._fav_cards.clear()
+
     # --------------------------------------------------------------- сетка
     def _visible_cards(self) -> list[ModCard]:
+        cards = self._favorite_cards() if self._favorites_only else self._cards
         query = self._search.text().strip().casefold()
         if not query:
-            return self._cards
+            return cards
         result = []
-        for card in self._cards:
+        for card in cards:
             rec = card.record
             haystack = " ".join(
                 (rec.name, rec.author, rec.category, rec.subcategory)
@@ -763,7 +958,14 @@ class ModsPage(QWidget):
             if widget is not None:
                 widget.hide()
                 widget.deleteLater()
+        # Скрытые карточки избранного не находятся в сетке, но остаются
+        # дочерними виджетами — освобождаем и их, иначе они копятся.
+        for card in self._fav_cards.values():
+            if all(card is not c for c in self._cards):
+                card.hide()
+                card.deleteLater()
         self._cards.clear()
+        self._fav_cards.clear()
         self._layout_cols = 0
         self._layout_card_w = 0
         self._layout_visible = []
@@ -775,7 +977,7 @@ class ModsPage(QWidget):
         card_w = self._card_width(cols)
         # Сначала подгоняем ширину всех карточек под колонку: обложки должны
         # быть крупными, а ряд — заполнять вьюпорт без пустых полос.
-        for card in self._cards:
+        for card in list(self._cards) + list(self._fav_cards.values()):
             card.set_card_width(card_w)
         # Пересобираем сетку только если изменилось число колонок, ширина
         # карточек или набор карточек. Иначе при каждом событии resize
@@ -800,7 +1002,7 @@ class ModsPage(QWidget):
             grid.setColumnStretch(c, 0)
 
         visible = {id(card) for card in cards}
-        for card in self._cards:
+        for card in list(self._cards) + list(self._fav_cards.values()):
             if id(card) not in visible:
                 card.hide()
 
@@ -868,90 +1070,177 @@ class ModsPage(QWidget):
 
     def _request_profile(self, record: ModRecord, file_id: int | None) -> bool:
         """Запускает загрузку профиля; True — запрос поставлен в очередь."""
-        if self._profile_worker is not None and self._profile_worker.isRunning():
+        if record.mod_id in self._profile_workers:
             return False
-        self._profile_record = record
-        self._pending_file_id = file_id
         worker = ApiWorker(self._client.get_mod_profile, record.mod_id, parent=self)
-        self._profile_worker = worker
-        worker.ok.connect(self._on_profile_loaded)
-        worker.err.connect(self._on_profile_error)
-        worker.finished.connect(self._on_profile_finished)
+        self._profile_workers[record.mod_id] = worker
+        worker.ok.connect(
+            lambda profile, rec=record, fid=file_id: self._on_profile_loaded(
+                profile, rec, fid
+            )
+        )
+        worker.err.connect(
+            lambda message, rec=record: self._on_profile_error(message, rec)
+        )
+        worker.finished.connect(lambda rec=record: self._on_profile_finished(rec))
         worker.start()
         return True
 
-    def _on_profile_finished(self) -> None:
-        if self._profile_worker is not None:
-            self._profile_worker.deleteLater()
-            self._profile_worker = None
-        self._profile_record = None
-        self._pending_file_id = None
+    def _on_profile_finished(self, record: ModRecord) -> None:
+        worker = self._profile_workers.pop(record.mod_id, None)
+        if worker is not None:
+            worker.deleteLater()
 
-    def _on_profile_error(self, message: str) -> None:
-        QMessageBox.warning(self, "GameBanana", message)
+    def _on_profile_error(self, message: str, record: ModRecord) -> None:
+        self._error_label.setText(f"GameBanana: {message}")
+        self._error_label.show()
 
-    def _on_profile_loaded(self, profile: dict) -> None:
-        record = self._profile_record
-        if record is None:
-            return
+    def _on_profile_loaded(
+        self, profile: dict, record: ModRecord, file_id: int | None
+    ) -> None:
         files: list[ModFile] = profile.get("files") or []
         if not files:
-            QMessageBox.information(
-                self, "Нет файлов", "У этого мода нет доступных для скачивания файлов."
-            )
+            self._notify("У этого мода нет файлов для скачивания.")
             return
+        if file_id is None and len(files) > 1 and self._choosing:
+            # Окно выбора уже открыто — не наслаиваем второе, а запомним
+            # запрос и покажем его после закрытия текущего.
+            self._pending_choose.append((record, profile))
+            return
+        self._choose_and_download(record, profile, files, file_id)
 
+    def _choose_and_download(
+        self,
+        record: ModRecord,
+        profile: dict,
+        files: list[ModFile],
+        file_id: int | None,
+    ) -> None:
         target: ModFile | None = None
-        if self._pending_file_id is not None:
+        if file_id is not None:
             # установка по ссылке GameBanana «в 1 клик»: нужен конкретный файл
-            wanted = self._pending_file_id
-            self._pending_file_id = None
-            target = next((f for f in files if f.file_id == wanted), files[0])
+            target = next((f for f in files if f.file_id == file_id), files[0])
         elif len(files) == 1:
             target = files[0]
         else:
-            target = self._choose_file(profile.get("name") or record.name, files)
-        if target is None:
+            self._choosing = True
+            try:
+                target = self._choose_file(
+                    profile.get("name") or record.name, files
+                )
+            finally:
+                self._choosing = False
+        if target is not None:
+            self._start_download(record, profile, target)
+        self._run_pending_choose()
+
+    def _run_pending_choose(self) -> None:
+        if self._choosing or not self._pending_choose:
             return
-        self._start_download(record, profile, target)
+        record, profile = self._pending_choose.pop(0)
+        files = profile.get("files") or []
+        if files:
+            self._choose_and_download(record, profile, files, None)
 
     def _choose_file(self, mod_name: str, files: list[ModFile]) -> ModFile | None:
+        """Выбор варианта мода: список с переносом длинных имён и прокруткой."""
         dialog = QDialog(self)
-        dialog.setWindowTitle("Выбор файла")
-        dialog.setFixedWidth(460)
+        dialog.setWindowTitle("Выбор файла мода")
+        dialog.setSizeGripEnabled(True)
         layout = QVBoxLayout(dialog)
+        layout.setContentsMargins(18, 16, 18, 14)
+        layout.setSpacing(10)
+
         title = QLabel(f"Файлы мода «{mod_name}»:")
         title.setObjectName("h2")
         title.setWordWrap(True)
         layout.addWidget(title)
 
-        chosen: list[ModFile | None] = [None]
-        for file_item in files:
-            caption = f"{file_item.name}  ({human_size(file_item.size)}, скачиваний: {file_item.downloads})"
-            btn = QPushButton(caption)
-            btn.clicked.connect(
-                lambda _=False, f=file_item: (
-                    chosen.__setitem__(0, f), dialog.accept()
-                )
-            )
-            layout.addWidget(btn)
+        hint = QLabel(
+            "Выберите один файл — это версия мода. Двойной клик тоже выбирает."
+        )
+        hint.setObjectName("dim")
+        hint.setWordWrap(True)
+        layout.addWidget(hint)
 
+        listing = QListWidget()
+        listing.setWordWrap(True)
+        listing.setSpacing(2)
+        # При изменении ширины окна пересчитываем высоту строк: длинные имена
+        # переносятся, а не обрезаются многоточием.
+        listing.setResizeMode(QListView.ResizeMode.Adjust)
+        listing.setTextElideMode(Qt.TextElideMode.ElideNone)
+        listing.setMinimumHeight(160)
+        listing.setSelectionMode(
+            QAbstractItemView.SelectionMode.SingleSelection
+        )
+        listing.setHorizontalScrollBarPolicy(
+            Qt.ScrollBarPolicy.ScrollBarAlwaysOff
+        )
+        # Свой делегат считает высоту строки по перенесённому тексту.
+        listing.setItemDelegate(_WrappingItemDelegate(listing))
+        for file_item in files:
+            item = QListWidgetItem(
+                f"{_soft_wrap(file_item.name)}\n"
+                f"{human_size(file_item.size)} · скачиваний: {file_item.downloads}"
+            )
+            item.setData(Qt.ItemDataRole.UserRole, file_item)
+            item.setToolTip(file_item.name)
+            listing.addItem(item)
+        if files:
+            listing.setCurrentRow(0)
+        layout.addWidget(listing, 1)
+
+        row = QHBoxLayout()
+        row.addStretch(1)
+        choose = QPushButton("Установить")
+        choose.setObjectName("primary")
         cancel = QPushButton("Отмена")
         cancel.setObjectName("danger")
+        row.addWidget(choose)
+        row.addWidget(cancel)
+        layout.addLayout(row)
+
+        chosen: list[ModFile | None] = [None]
+
+        def accept_current() -> None:
+            item = listing.currentItem()
+            if item is None:
+                return
+            chosen[0] = item.data(Qt.ItemDataRole.UserRole)
+            dialog.accept()
+
+        choose.clicked.connect(accept_current)
+        listing.itemDoubleClicked.connect(lambda _item: accept_current())
         cancel.clicked.connect(dialog.reject)
-        layout.addWidget(cancel)
+
+        rows = max(1, min(len(files), 6))
+        dialog.resize(640, min(680, 220 + rows * 58))
+        dialog.setMinimumSize(420, 260)
         dialog.exec()
         return chosen[0]
 
-    def _start_download(self, record: ModRecord, profile: dict, file_item: ModFile) -> None:
-        if self._download_worker is not None and self._download_worker.isRunning():
+    def _is_downloading(self, file_id: int) -> bool:
+        """Идёт ли уже скачивание этого файла (file_id уникален)."""
+        return any(
+            entry["ctx"][2].file_id == file_id
+            for entry in self._downloads.values()
+        )
+
+    def _start_download(
+        self, record: ModRecord, profile: dict, file_item: ModFile
+    ) -> None:
+        # Загрузки не блокируют каталог: диалог немодальный, можно открыть
+        # и поставить следующий мод, пока этот качается.
+        if self._is_downloading(file_item.file_id):
+            self._notify(f"«{record.name}» уже скачивается.")
             return
         name = safe_filename(file_item.name, fallback=f"mod_{file_item.file_id}.vpk")
         dest = app_data_dir() / "downloads" / str(file_item.file_id) / name
-        self._download_ctx = (record, profile, file_item)
 
+        self._download_seq += 1
+        token = self._download_seq
         dialog = DownloadDialog(self, name)
-        self._download_dialog = dialog
         worker = DownloadWorker(
             self._client,
             file_item.download_url,
@@ -959,40 +1248,51 @@ class ModsPage(QWidget):
             expected_md5=file_item.md5,
             parent=self,
         )
-        self._download_worker = worker
         worker.progress.connect(dialog.on_progress)
-        worker.done.connect(self._on_downloaded)
-        worker.err.connect(self._on_download_error)
-        worker.finished.connect(self._on_download_finished)
+        worker.done.connect(lambda path, t=token: self._on_downloaded(t, path))
+        worker.err.connect(lambda message, t=token: self._on_download_error(t, message))
+        worker.finished.connect(lambda t=token: self._on_download_finished(t))
         # Кнопка «Отмена» и закрытие окна диалога должны реально остановить
         # загрузку, а не просто перекрасить подпись.
         dialog.cancel_requested.connect(worker.cancel)
         dialog.rejected.connect(worker.cancel)
+        self._downloads[token] = {
+            "worker": worker,
+            "dialog": dialog,
+            "ctx": (record, profile, file_item),
+        }
+        dialog.show()
         worker.start()
-        dialog.exec()
 
-    def _on_download_finished(self) -> None:
-        if self._download_worker is not None:
-            self._download_worker.deleteLater()
-            self._download_worker = None
-        self._download_ctx = None
-        if self._download_dialog is not None:
-            self._download_dialog.deleteLater()
-            self._download_dialog = None
-
-    def _on_download_error(self, message: str) -> None:
-        worker = self._download_worker
-        cancelled = bool(worker is not None and worker.was_cancelled)
-        if self._download_dialog is not None:
-            self._download_dialog.on_error(message, cancelled=cancelled)
-
-    def _on_downloaded(self, path: Path) -> None:
-        context = self._download_ctx
-        if context is None:
+    def _on_download_finished(self, token: int) -> None:
+        entry = self._downloads.pop(token, None)
+        if entry is None:
             return
-        record, profile, file_item = context
-        if self._download_dialog is not None:
-            self._download_dialog.accept()
+        worker = entry.get("worker")
+        dialog = entry.get("dialog")
+        if worker is not None:
+            worker.deleteLater()
+        if dialog is not None:
+            dialog.deleteLater()
+
+    def _on_download_error(self, token: int, message: str) -> None:
+        entry = self._downloads.get(token)
+        if entry is None:
+            return
+        worker = entry.get("worker")
+        dialog = entry.get("dialog")
+        cancelled = bool(worker is not None and worker.was_cancelled)
+        if dialog is not None:
+            dialog.on_error(message, cancelled=cancelled)
+
+    def _on_downloaded(self, token: int, path: Path) -> None:
+        entry = self._downloads.get(token)
+        if entry is None:
+            return
+        record, profile, file_item = entry["ctx"]
+        dialog = entry.get("dialog")
+        if dialog is not None:
+            dialog.accept()
 
         meta = {
             "mod_id": record.mod_id,
@@ -1003,11 +1303,10 @@ class ModsPage(QWidget):
             "installed_at": time.strftime("%Y-%m-%d %H:%M"),
         }
         if steam.is_game_running(self._settings.game_process_name):
-            QMessageBox.warning(
-                self,
-                "Deadlock запущен",
-                "Игра сейчас запущена. Мод установится, но чтобы он появился "
-                "в игре, её нужно перезапустить.",
+            self._notify(
+                "Deadlock запущена. Мод установится, но появится в игре "
+                "после её перезапуска.",
+                ms=12000,
             )
         try:
             installed = self._mods.install_download(path, meta)
@@ -1020,39 +1319,43 @@ class ModsPage(QWidget):
             )
             return
 
-        names = "\n".join(item.file_name for item in installed[:8])
-        if len(installed) > 8:
-            names += f"\n…и ещё {len(installed) - 8}"
-        multi_note = (
-            "\n\nМод состоит из нескольких VPK — в «Установленных» он показан "
-            "одной строкой и включается/удаляется целиком."
-            if len(installed) > 1
-            else ""
-        )
+        names = ", ".join(item.file_name for item in installed[:4])
+        if len(installed) > 4:
+            names += f" и ещё {len(installed) - 4}"
         # Steam заменяет gameinfo.gi при обновлениях — без строки
         # citadel/addons установленный мод просто не загрузится.
         try:
             fixed = self._mods.ensure_mods_search_path()
         except ModError as exc:
-            search_note = f"\n\n⚠ Не удалось включить addons в gameinfo.gi:\n{exc}"
-        else:
-            search_note = (
-                "\n\nВ gameinfo.gi добавлена строка Game citadel/addons."
-                if fixed else ""
+            self._error_label.setText(
+                f"Мод установлен, но addons не включён в gameinfo.gi: {exc}"
             )
-        QMessageBox.information(
-            self,
-            "Установка завершена",
-            f"Мод установлен ({len(installed)} набор(ов) VPK):\n{names}\n\n"
-            f"Папка: {installed[0].path.parent}{multi_note}{search_note}",
+            self._error_label.show()
+        else:
+            if fixed:
+                names += " · addons включён в gameinfo.gi"
+        self._notify(
+            f"Установлен «{profile.get('name') or record.name}»: {names}",
+            ms=12000,
         )
         self._mark_installed(record.mod_id)
         self.installed_changed.emit()
         if self._settings.launch_after_install:
             steam.launch_game()
 
+    def _notify(self, text: str, ms: int = 8000) -> None:
+        """Ненавязчивое сообщение внизу каталога (не блокирует интерфейс)."""
+        self._notify_seq += 1
+        seq = self._notify_seq
+        self._notify_label.setText(text)
+        QTimer.singleShot(ms, lambda s=seq: self._clear_notify(s))
+
+    def _clear_notify(self, seq: int) -> None:
+        if seq == self._notify_seq:
+            self._notify_label.clear()
+
     def _mark_installed(self, mod_id: int | None) -> None:
-        for card in self._cards:
+        for card in list(self._cards) + list(self._fav_cards.values()):
             if card.record.mod_id == mod_id:
                 card.set_installed(True)
 
@@ -1062,7 +1365,7 @@ class ModsPage(QWidget):
             mod.mod_id for mod in self._mods.list_installed()
             if mod.mod_id is not None
         }
-        for card in self._cards:
+        for card in list(self._cards) + list(self._fav_cards.values()):
             card.set_installed(card.record.mod_id in installed_ids)
 
     # ------------------------------------------- ссылки «в 1 клик» (mmdl://)
@@ -1107,16 +1410,20 @@ class ModsPage(QWidget):
     # ------------------------------------------------------------- остановка
     def shutdown(self) -> None:
         """Останавливает фоновые операции при выходе из приложения."""
-        if self._download_worker is not None:
-            self._download_worker.cancel()
-        for worker in (
+        self._pending_choose.clear()
+        for entry in self._downloads.values():
+            worker = entry.get("worker")
+            if worker is not None:
+                worker.cancel()
+        workers = [
             self._loader,
             self._search_worker,
-            self._profile_worker,
-            self._download_worker,
             self._categories_worker,
             self._heroes_worker,
-        ):
+            *self._profile_workers.values(),
+            *(entry.get("worker") for entry in self._downloads.values()),
+        ]
+        for worker in workers:
             if worker is None or not worker.isRunning():
                 continue
             worker.wait(5000)

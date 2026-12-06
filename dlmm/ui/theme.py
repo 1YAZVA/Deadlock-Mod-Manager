@@ -92,6 +92,10 @@ QPushButton#gold { background: transparent; border: 1px solid {ACCENT};
                    color: {ACCENT}; font-weight: 600; }
 QPushButton#gold:hover { background: rgba(200, 169, 106, 0.12); }
 QPushButton#gold:pressed { background: rgba(200, 169, 106, 0.22); }
+QPushButton#favStar { background: transparent; border: none; color: {DIM};
+                      font-size: 19px; padding: 0 2px; }
+QPushButton#favStar:hover { color: {ACCENT_PALE}; }
+QPushButton#favStar:checked { color: {ACCENT}; }
 QPushButton#danger { background: transparent; border: 1px solid {DANGER};
                      color: {DANGER}; }
 QPushButton#danger:hover { background: rgba(208, 106, 90, 0.15); }

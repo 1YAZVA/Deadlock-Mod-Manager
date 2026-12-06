@@ -2,7 +2,7 @@
 """Страница «Установленные»: включение/отключение и удаление модов."""
 from __future__ import annotations
 
-from PyQt6.QtCore import QSize, Qt, QUrl, pyqtSignal
+from PyQt6.QtCore import QSize, Qt, QTimer, QUrl, pyqtSignal
 from PyQt6.QtGui import QColor, QIcon, QPainter, QPixmap
 from PyQt6.QtNetwork import QNetworkAccessManager, QNetworkDiskCache, QNetworkRequest
 from PyQt6.QtWidgets import (
@@ -58,6 +58,7 @@ class InstalledPage(QWidget):
         self._profile_failed: set[str] = set()
         self._profile_workers: set[ApiWorker] = set()
         self._profile_active = 0
+        self._populating = False
 
         self._nam = QNetworkAccessManager(self)
         cache = QNetworkDiskCache(self)
@@ -141,6 +142,7 @@ class InstalledPage(QWidget):
         header.setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
         header.setSectionResizeMode(3, QHeaderView.ResizeMode.ResizeToContents)
         self._table.itemSelectionChanged.connect(self._update_buttons)
+        self._table.itemChanged.connect(self._on_item_changed)
         root.addWidget(self._table, 1)
 
         self._hint_label = QLabel()
@@ -151,6 +153,7 @@ class InstalledPage(QWidget):
     # ------------------------------------------------------------ данные
     def refresh(self) -> None:
         mods = self._mods.list_installed()
+        self._populating = True
         self._table.setRowCount(len(mods))
         self._icon_items.clear()
         for row, mod in enumerate(mods):
@@ -171,10 +174,23 @@ class InstalledPage(QWidget):
             if len(files) > 1:
                 status += f" · файлов: {len(files)}"
             status_item = QTableWidgetItem(status)
+            status_item.setFlags(
+                Qt.ItemFlag.ItemIsEnabled
+                | Qt.ItemFlag.ItemIsSelectable
+                | Qt.ItemFlag.ItemIsUserCheckable
+            )
+            status_item.setCheckState(
+                Qt.CheckState.Checked if mod.enabled else Qt.CheckState.Unchecked
+            )
+            status_item.setToolTip(
+                "Галочка включает и отключает мод (файл переименовывается "
+                "в .vpk.off). Можно пользоваться и кнопкой сверху."
+            )
             status_item.setForeground(
                 QColor(OK if mod.enabled else DIM)
             )
             self._table.setItem(row, 3, status_item)
+        self._populating = False
 
         self._count_label.setText(f"Модов: {len(mods)}")
         needs_fix = bool(mods) and self._mods.mods_search_path_enabled() is False
@@ -212,6 +228,32 @@ class InstalledPage(QWidget):
                 "Мод из нескольких VPK показан одной строкой."
             )
         self._update_buttons()
+
+    def _on_item_changed(self, item: QTableWidgetItem) -> None:
+        """Галочка в колонке «Статус» включает/отключает весь мод."""
+        if self._populating or item.column() != 3:
+            return
+        name_item = self._table.item(item.row(), 0)
+        if name_item is None:
+            return
+        mod = name_item.data(_ROLE_MOD)
+        if not isinstance(mod, InstalledMod):
+            return
+        enabled = item.checkState() == Qt.CheckState.Checked
+        if enabled == mod.enabled:
+            return
+        # Перестраивать таблицу прямо из обработчика itemChanged нельзя —
+        # откладываем до возврата в цикл событий.
+        QTimer.singleShot(0, lambda m=mod, on=enabled: self._apply_row_enabled(m, on))
+
+    def _apply_row_enabled(self, mod: InstalledMod, enabled: bool) -> None:
+        try:
+            for name in mod.file_names or [mod.file_name]:
+                self._mods.set_enabled(name, enabled)
+        except ModError as exc:
+            QMessageBox.warning(self, "Не удалось переключить мод", str(exc))
+        self.refresh()
+        self.changed.emit()
 
     # ------------------------------------------------------------ обложки
     def _apply_row_icon(self, mod: InstalledMod, item: QTableWidgetItem) -> None:
