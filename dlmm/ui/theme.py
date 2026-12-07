@@ -110,6 +110,19 @@ QPushButton#navBig { text-align: center; padding: 12px; font-size: 14px;
 
 QFrame#filterPanel, QWidget#filterPanel {
     background: {CARD}; border: 1px solid {BORDER}; border-radius: 12px; }
+QFrame#downloadsPanel {
+    background: {SIDEBAR}; border-top: 1px solid {BORDER}; }
+QLabel#downloadsTitle { color: {ACCENT}; font-weight: 700; font-size: 13px; }
+QFrame#downloadRow {
+    background: {CARD}; border: 1px solid {BORDER}; border-radius: 8px; }
+QLabel#downloadName { color: {TEXT}; font-weight: 600; }
+QLabel#downloadStatus { color: {DIM}; font-size: 11px; }
+QLabel#downloadOk { color: {OK}; font-size: 11px; }
+QLabel#downloadError { color: {DANGER}; font-size: 11px; }
+QPushButton#downloadAction { background: transparent; border: none;
+    color: {DIM}; padding: 2px 6px; font-size: 11px; }
+QPushButton#downloadAction:hover { color: {ACCENT}; }
+QPushButton#downloadAction:disabled { color: {BORDER}; }
 QFrame#updateBanner, QWidget#updateBanner {
     background: qlineargradient(x1:0, y1:0, x2:1, y2:0,
         stop:0 rgba(200, 169, 106, 0.16), stop:1 rgba(200, 169, 106, 0.05));

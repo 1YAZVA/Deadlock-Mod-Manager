@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""Графические компоненты: карточка мода и диалог скачивания."""
+"""Графические компоненты: карточка мода/звука и раскладка фильтров."""
 from __future__ import annotations
 
 import time
@@ -7,13 +7,10 @@ import time
 from PyQt6.QtCore import QPoint, QRect, QSize, Qt, pyqtSignal
 from PyQt6.QtGui import QPixmap
 from PyQt6.QtWidgets import (
-    QDialog,
     QFrame,
     QHBoxLayout,
     QLabel,
     QLayout,
-    QMessageBox,
-    QProgressBar,
     QPushButton,
     QVBoxLayout,
     QWidget,
@@ -147,7 +144,7 @@ class ModCard(QFrame):
         self.preview.setObjectName("preview")
         self.preview.setFixedSize(self.PREVIEW_W, self.PREVIEW_H)
         self.preview.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.preview.setText("…")
+        self.preview.setText("♪" if record.model.casefold() == "sound" else "…")
         layout.addWidget(self.preview)
 
         # категория + версия
@@ -184,8 +181,11 @@ class ModCard(QFrame):
         )
         layout.addWidget(self.name_label)
 
-        hero = record.subcategory or "—"
-        self.hero_label = QLabel(f"Герой: {hero}")
+        is_sound = record.model.casefold() == "sound"
+        sub = record.subcategory or "—"
+        self.hero_label = QLabel(
+            f"Тип звука: {sub}" if is_sound else f"Герой: {sub}"
+        )
         self.hero_label.setObjectName("dim")
         self.hero_label.setToolTip(record.subcategory)
         layout.addWidget(self.hero_label)
@@ -285,79 +285,3 @@ class ModCard(QFrame):
         if self.record.profile_url:
             open_url(self.record.profile_url)
         super().mouseDoubleClickEvent(event)
-
-
-class DownloadDialog(QDialog):
-    """Диалог скачивания: прогресс, скорость, отмена."""
-
-    cancel_requested = pyqtSignal()
-
-    def __init__(self, parent: QWidget | None, file_name: str) -> None:
-        super().__init__(parent)
-        self.setWindowTitle("Скачивание мода")
-        # Не блокируем каталог: пока файл качается, можно открыть другой мод.
-        self.setModal(False)
-        self.setWindowModality(Qt.WindowModality.NonModal)
-        self.setFixedWidth(420)
-        self._cancelled = False
-        self._last_time = time.monotonic()
-        self._last_done = 0
-
-        layout = QVBoxLayout(self)
-        layout.setContentsMargins(18, 18, 18, 14)
-        layout.setSpacing(10)
-
-        title = QLabel(file_name)
-        title.setObjectName("h2")
-        title.setWordWrap(True)
-        layout.addWidget(title)
-
-        self.progress = QProgressBar()
-        self.progress.setRange(0, 100)
-        self.progress.setValue(0)
-        self.progress.setFormat("%p%")
-        layout.addWidget(self.progress)
-
-        self.status_label = QLabel("Соединение…")
-        self.status_label.setObjectName("dim")
-        layout.addWidget(self.status_label)
-
-        self._cancel_btn = QPushButton("Отмена")
-        self._cancel_btn.setObjectName("danger")
-        self._cancel_btn.clicked.connect(self._on_cancel)
-        row = QHBoxLayout()
-        row.addStretch(1)
-        row.addWidget(self._cancel_btn)
-        layout.addLayout(row)
-
-    # ------------------------------------------------------------ колбэки
-    def _on_cancel(self) -> None:
-        if self._cancelled:
-            return
-        self._cancelled = True
-        self._cancel_btn.setEnabled(False)
-        self.status_label.setText("Отмена…")
-        self.cancel_requested.emit()
-
-    def on_progress(self, done: int, total: int) -> None:
-        if total > 0:
-            if self.progress.maximum() == 0:  # вернулись из «бегущей полосы»
-                self.progress.setRange(0, 100)
-            percent = min(100, int(done * 100 / total))
-            self.progress.setValue(percent)
-        now = time.monotonic()
-        dt = now - self._last_time
-        if dt >= 0.4:
-            speed = (done - self._last_done) / dt
-            self._last_time, self._last_done = now, done
-            suffix = f" из {human_size(total)} · {human_size(speed)}/с" if total else f" · {human_size(speed)}/с"
-            self.status_label.setText(f"{human_size(done)}{suffix}")
-        if total <= 0 and self.progress.maximum() != 0:
-            self.progress.setRange(0, 0)  # «бегущая полоса», размер неизвестен
-
-    def on_error(self, message: str, cancelled: bool = False) -> None:
-        if cancelled or self._cancelled:
-            self.reject()
-            return
-        QMessageBox.critical(self, "Ошибка скачивания", message)
-        self.reject()

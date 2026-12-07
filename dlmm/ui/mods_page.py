@@ -2,6 +2,7 @@
 """Страница каталога модов: лента GameBanana, поиск, установка."""
 from __future__ import annotations
 
+import logging
 import time
 from pathlib import Path
 
@@ -37,6 +38,7 @@ from dlmm.api.gamebanana import (
     CatalogCategory,
     ModFile,
     ModRecord,
+    parse_mmdl_model,
     parse_mmdl_url,
     record_from_dict,
     record_to_dict,
@@ -46,7 +48,6 @@ from dlmm.config import MOD_CATEGORIES, MOD_SORTS, app_data_dir
 from dlmm.core import steam
 from dlmm.core.mods import ModError
 from dlmm.ui.widgets import (
-    DownloadDialog,
     FlowLayout,
     ModCard,
     human_count,
@@ -57,6 +58,10 @@ from dlmm.ui.workers import ApiWorker, CatalogLoader, DownloadWorker, SearchLoad
 _SKINS_ID = next(
     (cat_id for _label, name, cat_id in MOD_CATEGORIES if name == "Skins"), 0
 )
+# Виртуальная категория «Аудио»: звуки лежат в отдельном разделе GameBanana
+# (Sound/Index), а не среди модов, и не должны смешиваться с каталогом.
+_AUDIO_ID = -1
+logger = logging.getLogger("dlmm")
 
 
 def _plural(count: int, one: str, few: str, many: str) -> str:
@@ -148,6 +153,8 @@ class ModsPage(QWidget):
         self._notify_seq = 0
         self._choosing = False
         self._pending_choose: list[tuple[ModRecord, dict]] = []
+        self._audio_mode = False
+        self._downloads_panel = None
 
         # --- фильтры каталога (как на deadlockru.ru)
         self._sort = MOD_SORTS[0][1]
@@ -251,6 +258,16 @@ class ModsPage(QWidget):
             btn.clicked.connect(lambda _=False, c=cat_id: self._set_category(c))
             self._category_buttons[cat_id] = btn
             category_flow.addWidget(btn)
+        self._audio_btn = QPushButton("♪ Аудио")
+        self._audio_btn.setObjectName("chip")
+        self._audio_btn.setCheckable(True)
+        self._audio_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._audio_btn.setToolTip(
+            "Звуки из отдельного раздела GameBanana: VO, удары, музыка"
+        )
+        self._audio_btn.clicked.connect(lambda: self._set_category(_AUDIO_ID))
+        self._category_buttons[_AUDIO_ID] = self._audio_btn
+        category_flow.addWidget(self._audio_btn)
         fl.addLayout(category_flow)
 
         self._hero_toggle = QPushButton("Герои  ·  развернуть")
@@ -384,15 +401,23 @@ class ModsPage(QWidget):
 
     def _set_category(self, cat_id: int) -> None:
         self._clear_search_mode()
-        self._category_id = int(cat_id) or None
-        # Герои — это подкатегории «Скинов», с другой категорией несовместимы.
-        if self._category_id != _SKINS_ID:
+        cat_id = int(cat_id)
+        if cat_id == _AUDIO_ID:
+            self._audio_mode = True
+            self._category_id = None
             self._hero_id = None
+        else:
+            self._audio_mode = False
+            self._category_id = cat_id or None
+            # Герои — это подкатегории «Скинов», с другой категорией несовместимы.
+            if self._category_id != _SKINS_ID:
+                self._hero_id = None
         self._sync_filter_buttons()
         self.refresh()
 
     def _set_hero(self, hero_id: int) -> None:
         self._clear_search_mode()
+        self._audio_mode = False
         self._hero_id = int(hero_id) or None
         if self._hero_id:
             self._category_id = _SKINS_ID
@@ -405,6 +430,7 @@ class ModsPage(QWidget):
         self._fav_btn.setChecked(False)
         self._clear_favorite_cards()
         self._sort = MOD_SORTS[0][1]
+        self._audio_mode = False
         self._category_id = None
         self._hero_id = None
         self._sync_filter_buttons()
@@ -414,10 +440,13 @@ class ModsPage(QWidget):
         if not (
             self._category_id
             or self._hero_id
+            or self._audio_mode
             or self._sort != MOD_SORTS[0][1]
         ):
             return ""
         parts: list[str] = []
+        if self._audio_mode:
+            parts.append("Аудио")
         if self._category_id:
             parts.append(self._category_labels.get(self._category_id, ""))
         if self._hero_id:
@@ -443,12 +472,21 @@ class ModsPage(QWidget):
         for alias, btn in self._sort_buttons.items():
             btn.setChecked(alias == self._sort)
         for cat_id, btn in self._category_buttons.items():
-            selected = self._category_id is None if cat_id == 0 else cat_id == self._category_id
+            if cat_id == _AUDIO_ID:
+                selected = self._audio_mode
+            else:
+                selected = (
+                    (not self._audio_mode and self._category_id is None)
+                    if cat_id == 0
+                    else cat_id == self._category_id and not self._audio_mode
+                )
             btn.setChecked(selected)
         for hero_id, btn in self._hero_buttons.items():
             selected = self._hero_id is None if hero_id == 0 else hero_id == self._hero_id
             btn.setChecked(selected)
         if self._hero_toggle is not None:
+            # Звуки не делятся по героям — в режиме «Аудио» список прячем.
+            self._hero_toggle.setVisible(not self._audio_mode)
             arrow = "свернуть" if self._hero_panel_open else "развернуть"
             count = len(self._heroes or [])
             suffix = (
@@ -458,9 +496,14 @@ class ModsPage(QWidget):
             )
             chosen = f"  ·  {self._hero_name()}" if self._hero_id else ""
             self._hero_toggle.setText(f"Герои  ·  {arrow}{suffix}{chosen}")
+        if self._hero_scroll is not None:
+            self._hero_scroll.setVisible(
+                self._hero_panel_open and not self._audio_mode
+            )
         active = bool(
             self._category_id
             or self._hero_id
+            or self._audio_mode
             or self._favorites_only
             or self._sort != MOD_SORTS[0][1]
         )
@@ -470,6 +513,14 @@ class ModsPage(QWidget):
             f"★ Избранное  {count}" if count else "★ Избранное"
         )
         self._fav_btn.setChecked(self._favorites_only)
+        if self._audio_mode:
+            self._search.setPlaceholderText(
+                "Поиск по звукам: ввод — фильтр загруженных, Enter — поиск"
+            )
+        else:
+            self._search.setPlaceholderText(
+                "Поиск по каталогу: ввод — фильтр загруженных, Enter — поиск на GameBanana"
+            )
 
     def _load_categories(self) -> None:
         if self._categories_worker is not None:
@@ -621,6 +672,7 @@ class ModsPage(QWidget):
             self._settings.per_page,
             sort=self._sort,
             category_id=self._hero_id or self._category_id,
+            kind="sound" if self._audio_mode else "mod",
             parent=self,
         )
         self._loader.got.connect(self._on_loaded)
@@ -638,6 +690,7 @@ class ModsPage(QWidget):
             self._search_query,
             self._search_page + 1,
             self._settings.per_page,
+            kind="sound" if self._audio_mode else "mod",
             parent=self,
         )
         self._search_worker.got.connect(self._on_search_loaded)
@@ -762,7 +815,12 @@ class ModsPage(QWidget):
         else:
             active = self._active_filter_label()
             suffix = f" · {active}" if active else ""
-            if not self._category_id and not self._hero_id and self._total:
+            if (
+                not self._category_id
+                and not self._hero_id
+                and not self._audio_mode
+                and self._total
+            ):
                 self._category_buttons[0].setText(
                     f"{self._category_labels[0]}  {human_count(self._total)}"
                 )
@@ -1072,7 +1130,12 @@ class ModsPage(QWidget):
         """Запускает загрузку профиля; True — запрос поставлен в очередь."""
         if record.mod_id in self._profile_workers:
             return False
-        worker = ApiWorker(self._client.get_mod_profile, record.mod_id, parent=self)
+        fn = (
+            self._client.get_sound_profile
+            if record.model.casefold() == "sound"
+            else self._client.get_mod_profile
+        )
+        worker = ApiWorker(fn, record.mod_id, parent=self)
         self._profile_workers[record.mod_id] = worker
         worker.ok.connect(
             lambda profile, rec=record, fid=file_id: self._on_profile_loaded(
@@ -1092,8 +1155,10 @@ class ModsPage(QWidget):
             worker.deleteLater()
 
     def _on_profile_error(self, message: str, record: ModRecord) -> None:
-        self._error_label.setText(f"GameBanana: {message}")
+        text = self._friendly_error(message)
+        self._error_label.setText(f"GameBanana: {text}")
         self._error_label.show()
+        self._notify(f"Не удалось получить файлы «{record.name}»: {text}", ms=10000)
 
     def _on_profile_loaded(
         self, profile: dict, record: ModRecord, file_id: int | None
@@ -1126,7 +1191,9 @@ class ModsPage(QWidget):
             self._choosing = True
             try:
                 target = self._choose_file(
-                    profile.get("name") or record.name, files
+                    profile.get("name") or record.name,
+                    files,
+                    is_sound=record.model.casefold() == "sound",
                 )
             finally:
                 self._choosing = False
@@ -1142,16 +1209,20 @@ class ModsPage(QWidget):
         if files:
             self._choose_and_download(record, profile, files, None)
 
-    def _choose_file(self, mod_name: str, files: list[ModFile]) -> ModFile | None:
+    def _choose_file(
+        self, mod_name: str, files: list[ModFile], is_sound: bool = False
+    ) -> ModFile | None:
         """Выбор варианта мода: список с переносом длинных имён и прокруткой."""
         dialog = QDialog(self)
-        dialog.setWindowTitle("Выбор файла мода")
+        dialog.setWindowTitle("Выбор файла звука" if is_sound else "Выбор файла мода")
         dialog.setSizeGripEnabled(True)
         layout = QVBoxLayout(dialog)
         layout.setContentsMargins(18, 16, 18, 14)
         layout.setSpacing(10)
 
-        title = QLabel(f"Файлы мода «{mod_name}»:")
+        title = QLabel(
+            f"{'Файлы звука' if is_sound else 'Файлы мода'} «{mod_name}»:"
+        )
         title.setObjectName("h2")
         title.setWordWrap(True)
         layout.addWidget(title)
@@ -1227,11 +1298,25 @@ class ModsPage(QWidget):
             for entry in self._downloads.values()
         )
 
+    def set_downloads_panel(self, panel) -> None:
+        """Подключает общую панель загрузок из главного окна."""
+        self._downloads_panel = panel
+        if panel is not None:
+            panel.cancel_requested.connect(self.cancel_download)
+
+    def cancel_download(self, token: int) -> None:
+        entry = self._downloads.get(token)
+        if entry is None:
+            return
+        worker = entry.get("worker")
+        if worker is not None:
+            worker.cancel()
+
     def _start_download(
         self, record: ModRecord, profile: dict, file_item: ModFile
     ) -> None:
-        # Загрузки не блокируют каталог: диалог немодальный, можно открыть
-        # и поставить следующий мод, пока этот качается.
+        # Загрузки не блокируют каталог: прогресс идёт в общей панели внизу
+        # окна (как в Steam), отдельных окон больше нет.
         if self._is_downloading(file_item.file_id):
             self._notify(f"«{record.name}» уже скачивается.")
             return
@@ -1240,7 +1325,9 @@ class ModsPage(QWidget):
 
         self._download_seq += 1
         token = self._download_seq
-        dialog = DownloadDialog(self, name)
+        title = profile.get("name") or record.name
+        if self._downloads_panel is not None:
+            self._downloads_panel.start(token, title)
         worker = DownloadWorker(
             self._client,
             file_item.download_url,
@@ -1248,54 +1335,139 @@ class ModsPage(QWidget):
             expected_md5=file_item.md5,
             parent=self,
         )
-        worker.progress.connect(dialog.on_progress)
+        worker.progress.connect(
+            lambda done, total, t=token: self._on_download_progress(t, done, total)
+        )
         worker.done.connect(lambda path, t=token: self._on_downloaded(t, path))
         worker.err.connect(lambda message, t=token: self._on_download_error(t, message))
         worker.finished.connect(lambda t=token: self._on_download_finished(t))
-        # Кнопка «Отмена» и закрытие окна диалога должны реально остановить
-        # загрузку, а не просто перекрасить подпись.
-        dialog.cancel_requested.connect(worker.cancel)
-        dialog.rejected.connect(worker.cancel)
         self._downloads[token] = {
             "worker": worker,
-            "dialog": dialog,
             "ctx": (record, profile, file_item),
+            "done": False,
+            "failed": False,
+            "cancelled": False,
         }
-        dialog.show()
         worker.start()
+
+    def _on_download_progress(self, token: int, done: int, total: int) -> None:
+        if self._downloads_panel is not None:
+            self._downloads_panel.progress(token, done, total)
+
+    def _friendly_error(self, message: str) -> str:
+        """Переводит технический текст ошибки в понятную подсказку."""
+        text = (message or "").strip()
+        low = text.casefold()
+        if "отмен" in low:
+            return "Загрузка отменена."
+        if "контрольная сумма" in low or "не полностью" in low:
+            return "Файл скачался с ошибкой. Нажмите «Повторить»."
+        if "403" in low or "404" in low or "410" in low:
+            return (
+                "GameBanana не отдал файл (HTTP-ошибка). Возможно, автор "
+                "удалил файл или сайт временно недоступен."
+            )
+        if "429" in low or "слишком много" in low:
+            return "GameBanana ограничил частоту загрузок. Подождите минуту."
+        if "недостаточно места" in low or "no space" in low or "errno 28" in low:
+            return "На диске закончилось место для скачивания."
+        if (
+            "winerror 32" in low
+            or "being used by another process" in low
+            or "используется другим процессом" in low
+        ):
+            return (
+                "Файл занят другой программой. Закройте Deadlock (и окно "
+                "папки модов) и повторите."
+            )
+        if "99 модов" in low or ("99 " in low and "addons" in low):
+            return (
+                "В папке addons уже 99 модов — игра не увидит новый. "
+                "Удалите ненужные моды на странице «Установленные»."
+            )
+        if (
+            "не удалось распаковать" in low
+            or "архив поврежд" in low
+            or "not a zip file" in low
+            or "badzip" in low
+        ):
+            return (
+                "Архив повреждён или не поддерживается. Скачайте файл "
+                "заново; для .rar/.7z может понадобиться 7-Zip."
+            )
+        if (
+            "errno 13" in low
+            or "permission" in low
+            or "отказано в доступе" in low
+            or "access is denied" in low
+        ):
+            return (
+                "Нет доступа к папке игры. Закройте Deadlock и повторите "
+                "(или запустите менеджер от имени администратора)."
+            )
+        if "сеть" in low or "timeout" in low or "connection" in low:
+            return "Нет связи с GameBanana. Проверьте интернет и повторите."
+        return text or "Неизвестная ошибка загрузки."
+
+    def _retry_download(
+        self, record: ModRecord, profile: dict, file_item: ModFile
+    ) -> None:
+        self._start_download(record, profile, file_item)
 
     def _on_download_finished(self, token: int) -> None:
         entry = self._downloads.pop(token, None)
         if entry is None:
             return
         worker = entry.get("worker")
-        dialog = entry.get("dialog")
         if worker is not None:
             worker.deleteLater()
-        if dialog is not None:
-            dialog.deleteLater()
+        panel = self._downloads_panel
+        if panel is None:
+            return
+        if entry.get("cancelled"):
+            panel.cancelled(token)
+            return
+        if entry.get("failed"):
+            return
+        if entry.get("done"):
+            panel.finish(token, "Установлено")
+        else:
+            panel.finish(token, "Скачано")
 
     def _on_download_error(self, token: int, message: str) -> None:
         entry = self._downloads.get(token)
         if entry is None:
             return
         worker = entry.get("worker")
-        dialog = entry.get("dialog")
         cancelled = bool(worker is not None and worker.was_cancelled)
-        if dialog is not None:
-            dialog.on_error(message, cancelled=cancelled)
+        if cancelled:
+            entry["cancelled"] = True
+            return
+        entry["failed"] = True
+        text = self._friendly_error(message)
+        logger.warning("Ошибка загрузки «%s»: %s", entry["ctx"][0].name, message)
+        self._notify(f"Ошибка загрузки: {text}", ms=12000)
+        if self._downloads_panel is not None:
+            record, profile, file_item = entry["ctx"]
+            self._downloads_panel.fail(
+                token,
+                text,
+                retry=lambda r=record, p=profile, f=file_item: self._retry_download(
+                    r, p, f
+                ),
+            )
 
     def _on_downloaded(self, token: int, path: Path) -> None:
         entry = self._downloads.get(token)
         if entry is None:
             return
         record, profile, file_item = entry["ctx"]
-        dialog = entry.get("dialog")
-        if dialog is not None:
-            dialog.accept()
+        entry["done"] = True
 
         meta = {
             "mod_id": record.mod_id,
+            "model": record.model,
+            "category": record.category,
             "mod_name": profile.get("name") or record.name,
             "author": profile.get("author") or record.author,
             "preview_url": profile.get("preview_url") or record.preview_url or "",
@@ -1311,12 +1483,41 @@ class ModsPage(QWidget):
         try:
             installed = self._mods.install_download(path, meta)
         except ModError as exc:
-            QMessageBox.critical(self, "Ошибка установки", str(exc))
+            entry["failed"] = True
+            entry["done"] = False
+            text = self._friendly_error(str(exc))
+            logger.warning("Ошибка установки «%s»: %s", record.name, exc)
+            self._notify(f"Ошибка установки: {text}", ms=12000)
+            if self._downloads_panel is not None:
+                self._downloads_panel.fail(
+                    token,
+                    f"Не удалось установить: {text}",
+                    retry=lambda r=record, p=profile, f=file_item: (
+                        self._retry_download(r, p, f)
+                    ),
+                )
             return
         if not installed:
-            QMessageBox.warning(
-                self, "Установка", "В архиве не нашлось файлов .vpk."
-            )
+            entry["failed"] = True
+            entry["done"] = False
+            if record.model.casefold() == "sound":
+                reason = (
+                    "В архиве нет .vpk — звук не установить напрямую. "
+                    "Проверьте, что файл звука обновлён автором."
+                )
+            else:
+                reason = (
+                    "В архиве нет .vpk — это не мод Deadlock или файл "
+                    "скачался не полностью."
+                )
+            if self._downloads_panel is not None:
+                self._downloads_panel.fail(
+                    token,
+                    reason,
+                    retry=lambda r=record, p=profile, f=file_item: (
+                        self._retry_download(r, p, f)
+                    ),
+                )
             return
 
         names = ", ".join(item.file_name for item in installed[:4])
@@ -1396,8 +1597,14 @@ class ModsPage(QWidget):
             self._start_download(stub_record, stub_profile, stub_profile["files"][0])
             return True
 
+        model = parse_mmdl_model(url)
         stub_record = ModRecord(
-            mod_id=mod_id, name=f"Мод {mod_id} (ссылка GameBanana)"
+            mod_id=mod_id,
+            name=(
+                f"{'Звук' if model.casefold() == 'sound' else 'Мод'} "
+                f"{mod_id} (ссылка GameBanana)"
+            ),
+            model=model,
         )
         if not self._request_profile(stub_record, file_id):
             QMessageBox.information(

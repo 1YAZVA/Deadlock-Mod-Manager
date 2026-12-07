@@ -31,6 +31,7 @@ from dlmm.core.updater import (
     launch_installer_and_restart,
 )
 from dlmm.paths import asset
+from dlmm.ui.downloads_panel import DownloadsPanel
 from dlmm.ui.installed_page import InstalledPage
 from dlmm.ui.mods_page import ModsPage
 from dlmm.ui.settings_page import SettingsPage
@@ -109,6 +110,8 @@ class MainWindow(QMainWindow):
         self._mods_page = ModsPage(settings, client, mods)
         self._installed_page = InstalledPage(settings, mods, client)
         self._settings_page = SettingsPage(settings, client, mods)
+        self._downloads_panel = DownloadsPanel()
+        self._mods_page.set_downloads_panel(self._downloads_panel)
         self._mods_page.installed_changed.connect(self._installed_page.refresh)
         self._installed_page.changed.connect(self._mods_page.sync_installed_state)
         self._settings_page.saved.connect(self._on_settings_saved)
@@ -124,6 +127,9 @@ class MainWindow(QMainWindow):
         self._update_banner.install_ready.connect(self._install_update)
         content_layout.addWidget(self._update_banner)
         content_layout.addWidget(self._stack, 1)
+        # Панель загрузок внизу окна (как в Steam): видна, пока идёт
+        # скачивание, и не перекрывает каталог отдельным окном.
+        content_layout.addWidget(self._downloads_panel)
         layout.addWidget(content, 1)
         self.setCentralWidget(central)
 

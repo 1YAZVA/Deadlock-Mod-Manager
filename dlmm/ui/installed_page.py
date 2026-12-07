@@ -6,6 +6,7 @@ from PyQt6.QtCore import QSize, Qt, QTimer, QUrl, pyqtSignal
 from PyQt6.QtGui import QColor, QIcon, QPainter, QPixmap
 from PyQt6.QtNetwork import QNetworkAccessManager, QNetworkDiskCache, QNetworkRequest
 from PyQt6.QtWidgets import (
+    QDialog,
     QHBoxLayout,
     QHeaderView,
     QLabel,
@@ -21,12 +22,15 @@ from dlmm import __version__
 from dlmm.config import app_data_dir
 from dlmm.core import steam
 from dlmm.core.mods import InstalledMod, ModError, ModManager
-from dlmm.core.system import open_in_explorer
+from dlmm.core.system import open_in_explorer, open_url
 from dlmm.ui.theme import DIM, OK
 from dlmm.ui.widgets import human_size
 from dlmm.ui.workers import ApiWorker
 
 _ROLE_MOD = Qt.ItemDataRole.UserRole
+# Категории GameBanana, которые меняют модель героя и чаще всего ломают
+# камеру после обновлений игры (Violet и далее).
+_CAMERA_CATEGORIES = {"Skins", "Model Replacement"}
 
 
 class InstalledPage(QWidget):
@@ -102,6 +106,26 @@ class InstalledPage(QWidget):
         self._fix_bar.setVisible(False)
         root.addWidget(self._fix_bar)
 
+        # После обновления игры (Violet и новее) старые моды моделей/скинов
+        # могут «приморозить» камеру. Это не ошибка установки, а несовместимость
+        # самого мода — показываем подсказку и безопасный режим.
+        self._camera_bar = QWidget()
+        camera_layout = QHBoxLayout(self._camera_bar)
+        camera_layout.setContentsMargins(0, 0, 0, 0)
+        self._camera_label = QLabel(
+            "Установлены моды моделей/скинов. Если камера в игре застряла "
+            "после обновления Deadlock — отключите такие моды."
+        )
+        self._camera_label.setObjectName("warn")
+        self._camera_label.setWordWrap(True)
+        camera_btn = QPushButton("Камера сломалась?")
+        camera_btn.setObjectName("gold")
+        camera_btn.clicked.connect(self._show_camera_help)
+        camera_layout.addWidget(self._camera_label, 1)
+        camera_layout.addWidget(camera_btn)
+        self._camera_bar.setVisible(False)
+        root.addWidget(self._camera_bar)
+
         toolbar = QHBoxLayout()
         self._toggle_btn = QPushButton("Отключить")
         self._toggle_btn.setEnabled(False)
@@ -118,8 +142,23 @@ class InstalledPage(QWidget):
             "Кнопка переименует остальные файлы в правильные имена."
         )
         self._repair_btn.clicked.connect(self._repair_names)
+        self._camera_help_btn = QPushButton("Камера сломалась?")
+        self._camera_help_btn.setToolTip(
+            "Что делать, если после обновления Deadlock камера застряла "
+            "в герое: безопасный режим, поиск виновника, Camera Fixer."
+        )
+        self._camera_help_btn.clicked.connect(self._show_camera_help)
+        self._safe_btn = QPushButton("Отключить все")
+        self._safe_btn.setObjectName("gold")
+        self._safe_btn.setToolTip(
+            "Безопасный режим: отключить все моды одним кликом. Если камера "
+            "перестала ломаться — включайте моды по одному и найдите виновника."
+        )
+        self._safe_btn.clicked.connect(self._toggle_all)
         toolbar.addWidget(self._toggle_btn)
         toolbar.addWidget(self._delete_btn)
+        toolbar.addWidget(self._safe_btn)
+        toolbar.addWidget(self._camera_help_btn)
         toolbar.addWidget(self._folder_btn)
         toolbar.addWidget(self._repair_btn)
         toolbar.addStretch(1)
@@ -165,6 +204,10 @@ class InstalledPage(QWidget):
                 if len(files) > 1
                 else f"Файл: {mod.file_name}"
             )
+            if mod.category:
+                name_item.setToolTip(
+                    f"{name_item.toolTip()}\nКатегория: {mod.category}"
+                )
             self._table.setItem(row, 0, name_item)
             self._icon_items[mod.file_name] = name_item
             self._apply_row_icon(mod, name_item)
@@ -193,6 +236,15 @@ class InstalledPage(QWidget):
         self._populating = False
 
         self._count_label.setText(f"Модов: {len(mods)}")
+        any_enabled = any(mod.enabled for mod in mods)
+        self._safe_btn.setText("Отключить все" if any_enabled else "Включить все")
+        self._safe_btn.setEnabled(bool(mods))
+        camera_risk = any(
+            mod.model.casefold() == "mod"
+            and mod.category in _CAMERA_CATEGORIES
+            for mod in mods
+        )
+        self._camera_bar.setVisible(camera_risk)
         needs_fix = bool(mods) and self._mods.mods_search_path_enabled() is False
         self._fix_bar.setVisible(needs_fix)
         if needs_fix:
@@ -254,6 +306,99 @@ class InstalledPage(QWidget):
             QMessageBox.warning(self, "Не удалось переключить мод", str(exc))
         self.refresh()
         self.changed.emit()
+
+    def _toggle_all(self) -> None:
+        """Безопасный режим: выключить все моды или вернуть их обратно."""
+        mods = self._mods.list_installed()
+        if not mods:
+            return
+        self._set_all_enabled(not any(mod.enabled for mod in mods))
+
+    def _set_all_enabled(self, enabled: bool) -> None:
+        mods = self._mods.list_installed()
+        if not mods:
+            return
+        errors: list[str] = []
+        for mod in mods:
+            if mod.enabled == enabled:
+                continue
+            try:
+                for name in mod.file_names or [mod.file_name]:
+                    self._mods.set_enabled(name, enabled)
+            except ModError as exc:
+                errors.append(str(exc))
+        self.refresh()
+        self.changed.emit()
+        if errors:
+            QMessageBox.warning(
+                self,
+                "Не удалось переключить все моды",
+                "\n".join(errors[:6]),
+            )
+        else:
+            self._hint_label.setText(
+                "Все моды включены."
+                if enabled
+                else "Все моды отключены. Запустите игру и проверьте камеру."
+            )
+
+    def _show_camera_help(self) -> None:
+        """Подсказка по «сломанной камере» после обновлений Deadlock."""
+        dialog = QDialog(self)
+        dialog.setWindowTitle("Камера сломалась — что делать")
+        dialog.setMinimumWidth(560)
+        layout = QVBoxLayout(dialog)
+        layout.setContentsMargins(18, 16, 18, 14)
+        layout.setSpacing(10)
+
+        title = QLabel("Камера застряла в герое или не двигается?")
+        title.setObjectName("h2")
+        title.setWordWrap(True)
+        layout.addWidget(title)
+
+        text = QLabel(
+            "После обновления Deadlock (Violet и новее) старые моды моделей и "
+            "скинов ломают камеру: в VMDL-файле изменились точки крепления и "
+            "камеры. Сам менеджер это не исправляет — виноват устаревший файл "
+            "мода.\n\n"
+            "Что делать:\n"
+            "1. Нажмите «Отключить все» вверху страницы и запустите игру. "
+            "Если камера работает — виноват один из модов.\n"
+            "2. Включайте моды по одному галочкой в колонке «Статус» "
+            "(сначала звук и HUD, потом скины/модели) и находите виновника.\n"
+            "3. Обновите этот мод на GameBanana: автор мог выпустить фикс. "
+            "Обычно достаточно скачать мод заново.\n"
+            "4. Если фикса нет — используйте Camera Fixer или Attachment "
+            "Fixer: они правят точки камеры внутри VPK."
+        )
+        text.setWordWrap(True)
+        text.setTextInteractionFlags(
+            Qt.TextInteractionFlag.TextSelectableByMouse
+        )
+        layout.addWidget(text)
+
+        row = QHBoxLayout()
+        disable_btn = QPushButton("Отключить все моды")
+        disable_btn.setObjectName("gold")
+        disable_btn.clicked.connect(lambda: self._set_all_enabled(False))
+        disable_btn.clicked.connect(dialog.accept)
+        row.addWidget(disable_btn)
+        camera_btn = QPushButton("Открыть Camera Fixer")
+        camera_btn.clicked.connect(
+            lambda: open_url("https://gamebanana.com/tools/24567")
+        )
+        row.addWidget(camera_btn)
+        attach_btn = QPushButton("Attachment Fixer")
+        attach_btn.clicked.connect(
+            lambda: open_url("https://gamebanana.com/tools/24554")
+        )
+        row.addWidget(attach_btn)
+        row.addStretch(1)
+        close_btn = QPushButton("Закрыть")
+        close_btn.clicked.connect(dialog.reject)
+        row.addWidget(close_btn)
+        layout.addLayout(row)
+        dialog.exec()
 
     # ------------------------------------------------------------ обложки
     def _apply_row_icon(self, mod: InstalledMod, item: QTableWidgetItem) -> None:
@@ -357,7 +502,12 @@ class InstalledPage(QWidget):
             return
         while self._profile_active < 3 and self._profile_queue:
             mod = self._profile_queue.pop(0)
-            worker = ApiWorker(client.get_mod_profile, mod.mod_id, parent=self)
+            fn = (
+                client.get_sound_profile
+                if mod.model.casefold() == "sound"
+                else client.get_mod_profile
+            )
+            worker = ApiWorker(fn, mod.mod_id, parent=self)
             self._profile_workers.add(worker)
             self._profile_active += 1
             worker.ok.connect(lambda profile, m=mod: self._on_profile(m, profile))

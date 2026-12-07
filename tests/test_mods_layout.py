@@ -271,17 +271,43 @@ class ModsLayoutTests(unittest.TestCase):
         self.page._toggle_favorites()
         self.assertEqual(self.page._grid.count(), 0)
 
-    def test_download_dialog_is_modeless(self) -> None:
-        from PyQt6.QtCore import Qt
+    def test_downloads_panel_shows_progress_and_cancel(self) -> None:
+        from dlmm.ui.downloads_panel import DownloadsPanel
 
-        from dlmm.ui.widgets import DownloadDialog
+        panel = DownloadsPanel()
+        panel.start(1, "Glorpy")
+        self.assertFalse(panel.isHidden())
+        row = panel._rows[1]
+        row._last_time -= 1.0  # чтобы строка сразу показала скорость
+        panel.progress(1, 50, 100)
+        self.assertEqual(row.progress.value(), 50)
+        self.assertIn("из", row.status_label.text())
 
-        dialog = DownloadDialog(None, "mod.zip")
-        self.assertFalse(dialog.isModal())
-        self.assertEqual(
-            dialog.windowModality(), Qt.WindowModality.NonModal
-        )
-        dialog.deleteLater()
+        cancelled: list[int] = []
+        panel.cancel_requested.connect(cancelled.append)
+        row.action_btn.click()
+        self.assertEqual(cancelled, [1])
+
+        panel.fail(1, "Нет связи", retry=lambda: None)
+        self.assertEqual(row.action_btn.text(), "Повторить")
+        panel.remove(1)
+        self.assertTrue(panel.is_empty())
+        panel.deleteLater()
+
+    def test_audio_filter_loads_sound_section(self) -> None:
+        self.page._set_category(-1)
+        self.assertTrue(self.page._audio_mode)
+        self.assertTrue(self.page._audio_btn.isChecked())
+        self.assertFalse(self.page._category_buttons[0].isChecked())
+        self.assertTrue(self.page._audio_btn.text().endswith("Аудио"))
+        # Звуки не делятся по героям — фильтр героев в «Аудио» скрыт.
+        self.assertTrue(self.page._hero_toggle.isHidden())
+
+        self.page._set_category(31713)
+        self.assertFalse(self.page._audio_mode)
+        self.assertFalse(self.page._audio_btn.isChecked())
+        self.assertTrue(self.page._category_buttons[31713].isChecked())
+        self.assertFalse(self.page._hero_toggle.isHidden())
 
     def test_file_picker_scrolls_and_wraps_long_names(self) -> None:
         from unittest import mock
@@ -381,6 +407,107 @@ class ModsLayoutTests(unittest.TestCase):
 
         self.assertIn(("pak03_dir.vpk", False), mods.calls)
         self.assertIn(("pak06_dir.vpk", False), mods.calls)
+        page.deleteLater()
+
+    def test_friendly_download_errors(self) -> None:
+        self.assertIn("HTTP", self.page._friendly_error("HTTP 404: Not Found"))
+        self.assertIn(
+            "занят", self.page._friendly_error("WinError 32: file is used")
+        )
+        self.assertIn(
+            "место", self.page._friendly_error("No space left on device")
+        )
+        self.assertIn(
+            "99", self.page._friendly_error("В папке addons уже 99 модов")
+        )
+        self.assertIn(
+            "Архив",
+            self.page._friendly_error("Не удалось распаковать архив мода"),
+        )
+
+    def test_cancelled_download_marks_row_cancelled(self) -> None:
+        from dlmm.api.gamebanana import ModFile, ModRecord
+        from dlmm.ui.downloads_panel import DownloadsPanel
+
+        class _FakeWorker:
+            was_cancelled = True
+
+            def deleteLater(self) -> None:
+                pass
+
+        panel = DownloadsPanel()
+        self.page.set_downloads_panel(panel)
+        token = 7
+        panel.start(token, "Звук")
+        self.page._downloads[token] = {
+            "worker": _FakeWorker(),
+            "ctx": (
+                ModRecord(mod_id=1, name="Звук", model="Sound"),
+                {},
+                ModFile(file_id=1, name="a.vpk", size=0, download_url=""),
+            ),
+            "done": False,
+            "failed": False,
+            "cancelled": False,
+        }
+        self.page._on_download_error(token, "Загрузка отменена")
+        self.page._on_download_finished(token)
+
+        self.assertEqual(panel._rows[token]._state, "cancelled")
+        self.assertNotIn(token, self.page._downloads)
+        self.page.set_downloads_panel(None)
+        panel.deleteLater()
+
+    def test_installed_safe_mode_disables_all_mods(self) -> None:
+        from pathlib import Path
+        from types import SimpleNamespace
+
+        from dlmm.core.mods import InstalledMod
+        from dlmm.ui.installed_page import InstalledPage
+
+        class _AllMods:
+            def __init__(self) -> None:
+                self.calls: list[tuple[str, bool]] = []
+                self.enabled = {"pak03_dir.vpk": True, "pak04_dir.vpk": True}
+
+            def list_installed(self):
+                return [
+                    InstalledMod(
+                        file_name=name,
+                        path=Path(name),
+                        size=10,
+                        enabled=on,
+                        mod_name=f"Mod {name}",
+                        category="Skins" if name.startswith("pak03") else "HUD",
+                    )
+                    for name, on in self.enabled.items()
+                ]
+
+            def mods_search_path_enabled(self) -> bool:
+                return True
+
+            def has_noncanonical_slots(self) -> bool:
+                return False
+
+            def set_enabled(self, name: str, enabled: bool) -> None:
+                self.calls.append((name, enabled))
+                self.enabled[name] = enabled
+
+        mods = _AllMods()
+        page = InstalledPage(SimpleNamespace(game_path=""), mods, None)
+        page.refresh()
+        page.show()
+        self._wait(50)
+        self.assertTrue(page._camera_bar.isVisible())
+        self.assertEqual(page._safe_btn.text(), "Отключить все")
+
+        page._set_all_enabled(False)
+        self.assertEqual(
+            mods.calls,
+            [("pak03_dir.vpk", False), ("pak04_dir.vpk", False)],
+        )
+        self.assertFalse(any(mods.enabled.values()))
+        self.assertEqual(page._safe_btn.text(), "Включить все")
         page.deleteLater()
 
 

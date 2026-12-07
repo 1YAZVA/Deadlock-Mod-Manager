@@ -11,7 +11,12 @@ import zipfile
 from pathlib import Path
 from unittest import mock
 
-from dlmm.api.gamebanana import first_image_url, parse_mmdl_url, safe_filename
+from dlmm.api.gamebanana import (
+    first_image_url,
+    parse_mmdl_model,
+    parse_mmdl_url,
+    safe_filename,
+)
 from dlmm.config import Settings
 from dlmm.core.mods import ModError, ModManager
 
@@ -63,6 +68,17 @@ class UrlParsingTests(unittest.TestCase):
         self.assertIsNone(parse_mmdl_url("https://example.com/mmdl/1"))
         self.assertIsNone(parse_mmdl_url(""))
         self.assertIsNone(parse_mmdl_url(None))
+
+    def test_mmdl_model_selects_sound_profile(self) -> None:
+        self.assertEqual(
+            parse_mmdl_model("https://gamebanana.com/mmdl/1,Sound,96637"),
+            "Sound",
+        )
+        self.assertEqual(
+            parse_mmdl_model("deadlock-mod-manager://https://gamebanana.com/mmdl/5,Mod,9"),
+            "Mod",
+        )
+        self.assertEqual(parse_mmdl_model("gamebanana.com/mmdl/1"), "Mod")
 
     def test_safe_filename(self) -> None:
         self.assertEqual(safe_filename("../a/b:c?.zip"), "b_c_.zip")
@@ -700,6 +716,76 @@ class CatalogApiTests(unittest.TestCase):
         client.list_mods(1, 999)
         self.assertNotIn("_aFilters[Generic_Category]", captured)
         self.assertEqual(captured["_nPerpage"], 48)  # защитный верхний предел
+
+    def test_list_sounds_uses_sound_section_and_audio_category(self) -> None:
+        from dlmm.api.gamebanana import GameBananaClient
+
+        client = GameBananaClient()
+        calls: list[tuple[str, dict]] = []
+
+        def fake_get(path: str, params: dict | None = None):
+            calls.append((path, params or {}))
+            return {
+                "_aMetadata": {"_nRecordCount": 5734},
+                "_aRecords": [
+                    {
+                        "_idRow": 82861,
+                        "_sName": "NEW DOORMAN GUN SOUND",
+                        "_sModelName": "Sound",
+                        "_aSubmitter": {"_sName": "Tester"},
+                        "_aRootCategory": {"_sName": "Other/Misc"},
+                        "_nLikeCount": 4,
+                        "_tsDateAdded": 100,
+                        "_sProfileUrl": "https://gamebanana.com/sounds/82861",
+                    }
+                ],
+            }
+
+        client._get_data = fake_get  # type: ignore[method-assign]
+        records, total = client.list_sounds(2, 24)
+
+        self.assertEqual(total, 5734)
+        self.assertEqual(calls[0][0], "/Sound/Index")
+        self.assertEqual(calls[0][1]["_aFilters[Generic_Game]"], 20948)
+        self.assertEqual(len(records), 1)
+        record = records[0]
+        self.assertEqual(record.model, "Sound")
+        self.assertEqual(record.category, "Аудио")
+        self.assertEqual(record.subcategory, "Other/Misc")
+
+    def test_sound_profile_parses_files(self) -> None:
+        from dlmm.api.gamebanana import GameBananaClient
+
+        client = GameBananaClient()
+        captured: dict = {}
+
+        def fake_get(path: str, params: dict | None = None):
+            captured["path"] = path
+            return {
+                "_sModelName": "Sound",
+                "_sName": "NEW DOORMAN GUN SOUND",
+                "_aSubmitter": {"_sName": "Tester"},
+                "_aFiles": [
+                    {
+                        "_idRow": 1538917,
+                        "_sFile": "pak01_dir_d3835.zip",
+                        "_nFilesize": 266510,
+                        "_nDownloadCount": 1353,
+                        "_sDownloadUrl": "https://gamebanana.com/dl/1538917",
+                        "_sMd5Checksum": "abc",
+                    }
+                ],
+            }
+
+        client._get_data = fake_get  # type: ignore[method-assign]
+        profile = client.get_sound_profile(82861)
+
+        self.assertEqual(captured["path"], "/Sound/82861/ProfilePage")
+        self.assertEqual(profile["model"], "Sound")
+        self.assertEqual(profile["name"], "NEW DOORMAN GUN SOUND")
+        self.assertEqual(len(profile["files"]), 1)
+        self.assertEqual(profile["files"][0].name, "pak01_dir_d3835.zip")
+        self.assertEqual(profile["files"][0].md5, "abc")
 
     def test_subcategories_parse_ids_and_counts(self) -> None:
         from dlmm.api.gamebanana import CatalogCategory, GameBananaClient

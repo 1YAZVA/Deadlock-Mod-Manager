@@ -50,6 +50,10 @@ _MMDL_RE = re.compile(
     r"(?:,[^,]*,\s*(\d+))?",
     re.IGNORECASE,
 )
+# Модель в ссылке установки: mmdl/<file_id>,Mod,<mod_id> или ...,Sound,...
+_MMDL_MODEL_RE = re.compile(
+    r"gamebanana\.com/mmdl/\d+\s*,\s*([A-Za-z]+)", re.IGNORECASE
+)
 
 _WINDOWS_BAD_CHARS = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
 
@@ -146,6 +150,16 @@ def parse_mmdl_url(text: str) -> tuple[int, int | None] | None:
     file_id = int(match.group(1))
     mod_id = int(match.group(2)) if match.group(2) else None
     return file_id, mod_id
+
+
+def parse_mmdl_model(text: str) -> str:
+    """Модель из ссылки установки (Mod, Sound…); по умолчанию Mod.
+
+    Нужна, чтобы ссылка «в 1 клик» со страницы звука открывала профиль
+    Sound, а не Mod с тем же числовым id.
+    """
+    match = _MMDL_MODEL_RE.search(text or "")
+    return match.group(1).title() if match else "Mod"
 
 
 def record_to_dict(record: ModRecord) -> dict:
@@ -273,8 +287,15 @@ class GameBananaClient:
             raise GameBananaError("Неожиданный формат ответа GameBanana")
         return data
 
-    def _get_page(self, path: str, params: dict) -> tuple[list[ModRecord], int]:
-        """Страница Mod/Index -> (записи Mod, всего записей)."""
+    def _get_page(
+        self, path: str, params: dict, expected_model: str = "mod"
+    ) -> tuple[list[ModRecord], int]:
+        """Страница каталога -> (записи нужной модели, всего записей).
+
+        Моды и звуки живут в разных разделах GameBanana (Mod/Index и
+        Sound/Index), поэтому фильтр по модели обязателен: иначе в «Аудио»
+        попали бы обычные моды, а в каталог — звуки.
+        """
         data = self._get_json(path, params)
         meta = data.get("_aMetadata") or {}
         total = int(meta.get("_nRecordCount") or 0)
@@ -283,8 +304,8 @@ class GameBananaClient:
             if not isinstance(raw, dict):
                 continue
             record = self._parse_record(raw)
-            # WiP, Tool, Sound и прочее в каталог модов не попадают.
-            if record and record.model.casefold() == "mod":
+            # WiP, Tool и прочее в каталог модов не попадают.
+            if record and record.model.casefold() == expected_model.casefold():
                 records.append(record)
         return records, total
 
@@ -323,6 +344,26 @@ class GameBananaClient:
         if category_id:
             params["_aFilters[Generic_Category]"] = int(category_id)
         return self._get_page("/Mod/Index", params)
+
+    def list_sounds(
+        self,
+        page: int = 1,
+        per_page: int = 24,
+        sort: str = "Generic_Newest",
+    ) -> tuple[list[ModRecord], int]:
+        """Каталог звуков Deadlock (отдельный раздел GameBanana).
+
+        Звуки — это не моды: у них другой раздел (Sound/Index), поэтому
+        они показываются только на вкладке «Аудио» и не смешиваются с
+        каталогом модов.
+        """
+        params: dict = {
+            "_nPerpage": max(1, min(int(per_page), 48)),
+            "_nPage": max(1, int(page)),
+            "_aFilters[Generic_Game]": self.game_id,
+            "_sSort": (sort or "Generic_Newest"),
+        }
+        return self._get_page("/Sound/Index", params, expected_model="sound")
 
     def get_categories(self) -> list[CatalogCategory]:
         """Корневые категории Deadlock с количеством модов."""
@@ -391,6 +432,25 @@ class GameBananaClient:
             },
         )
 
+    def search_sounds(
+        self, query: str, page: int = 1, per_page: int = 15
+    ) -> tuple[list[ModRecord], int]:
+        """Поиск только по разделу звуков (вкладка «Аудио»)."""
+        query = (query or "").strip()
+        if not query:
+            return [], 0
+        return self._get_page(
+            "/Util/Search/Results",
+            {
+                "_sSearchString": query,
+                "_sModelName": "Sound",
+                "_idGameRow": self.game_id,
+                "_nPerpage": max(1, min(int(per_page), 15)),
+                "_nPage": max(1, int(page)),
+            },
+            expected_model="sound",
+        )
+
     def _parse_record(self, raw: dict) -> ModRecord | None:
         try:
             mod_id = int(raw.get("_idRow"))
@@ -399,13 +459,21 @@ class GameBananaClient:
         submitter = raw.get("_aSubmitter") or {}
         root_category = raw.get("_aRootCategory") or {}
         sub_category = raw.get("_aSubCategory") or {}
+        model = str(raw.get("_sModelName") or "Mod")
+        category = str(root_category.get("_sName") or "")
+        subcategory = str(sub_category.get("_sName") or "")
+        if model.casefold() == "sound":
+            # У звуков root-категория — это тип звука (Abilities, VOs,
+            # Killsounds…). На карточке показываем «Аудио», а тип — ниже.
+            subcategory = category
+            category = "Аудио"
         return ModRecord(
             mod_id=mod_id,
             name=str(raw.get("_sName") or f"Mod {mod_id}"),
-            model=str(raw.get("_sModelName") or "Mod"),
+            model=model,
             author=str(submitter.get("_sName") or ""),
-            category=str(root_category.get("_sName") or ""),
-            subcategory=str(sub_category.get("_sName") or ""),
+            category=category,
+            subcategory=subcategory,
             version=str(raw.get("_sVersion") or ""),
             likes=int(raw.get("_nLikeCount") or 0),
             views=int(raw.get("_nViewCount") or 0),
@@ -421,6 +489,15 @@ class GameBananaClient:
     def get_mod_profile(self, mod_id: int) -> dict:
         """Профиль мода: имя, автор, описание, список файлов."""
         data = self._get_json(f"/Mod/{mod_id}/ProfilePage")
+        return self._parse_profile(data, mod_id)
+
+    def get_sound_profile(self, sound_id: int) -> dict:
+        """Профиль звука: формат ответа совпадает с профилем мода."""
+        data = self._get_json(f"/Sound/{sound_id}/ProfilePage")
+        return self._parse_profile(data, sound_id)
+
+    def _parse_profile(self, data: dict, mod_id: int) -> dict:
+        """Разбирает общий для Mod/Sound ответ ProfilePage."""
         files: list[ModFile] = []
         for raw in data.get("_aFiles") or []:
             if not isinstance(raw, dict) or raw.get("_bIsArchived"):
@@ -449,9 +526,15 @@ class GameBananaClient:
                     date_added=int(raw.get("_tsDateAdded") or 0),
                 )
             )
-        description = str(data.get("_sText") or data.get("_aDescription") or "")
+        description = str(
+            data.get("_sText")
+            or data.get("_aDescription")
+            or data.get("_sDescription")
+            or ""
+        )
         return {
             "mod_id": mod_id,
+            "model": str(data.get("_sModelName") or ""),
             "name": str(data.get("_sName") or ""),
             "author": str((data.get("_aSubmitter") or {}).get("_sName") or ""),
             "description": description[:600],

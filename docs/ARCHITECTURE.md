@@ -60,11 +60,12 @@ flowchart LR
 | `dlmm/core/system.py` | автозапуск с Windows (HKCU Run), регистрация/удаление протокола `deadlock-mod-manager://`, открытие папок/ссылок |
 | `dlmm/ui/main_window.py` | окно: сайдбар (логотип, навигация, кнопки игры), страницы, Vanilla-вотчер, перехват закрытия окна |
 | `dlmm/ui/tray.py` | иконка трея + контекстное меню + всплывающие сообщения |
-| `dlmm/ui/mods_page.py` | каталог: пагинация ленты, поиск, превью (QNetworkAccessManager), диалоги скачивания/выбора файла |
-| `dlmm/ui/installed_page.py` | таблица установленных модов + действия |
+| `dlmm/ui/mods_page.py` | каталог: пагинация ленты, поиск, превью (QNetworkAccessManager), режим «Аудио» (Sound/Index), выбор файла, запуск загрузок |
+| `dlmm/ui/downloads_panel.py` | единая панель загрузок внизу окна: строки с прогрессом, скоростью, «Отмена»/«Повторить», сворачивание |
+| `dlmm/ui/installed_page.py` | таблица установленных модов + действия, безопасный режим и помощь с камерой |
 | `dlmm/ui/settings_page.py` | форма настроек, проверка API, применение системных настроек |
-| `dlmm/ui/theme.py` | палитра и глобальный QSS |
-| `dlmm/ui/widgets.py` | `ModCard`, `DownloadDialog`, форматтеры размеров |
+| `dlmm/ui/theme.py` | палитра и глобальный QSS (включая стили панели загрузок) |
+| `dlmm/ui/widgets.py` | `ModCard` (мод и звук), `FlowLayout`, форматтеры размеров |
 | `dlmm/ui/workers.py` | `ApiWorker`, `CatalogLoader`, `SearchLoader`, `DownloadWorker`, `GameSessionWatcher` (все — QThread) |
 
 ## Ключевые сценарии
@@ -73,14 +74,14 @@ flowchart LR
 
 ```
 ModCard.клик → ModsPage._on_install_clicked(record)
-  → ApiWorker(get_mod_profile)            # фон: файлы мода
+  → ApiWorker(get_mod_profile | get_sound_profile)  # фон: файлы мода/звука
   → (если файлов много) диалог выбора     # ModFile: id, имя, размер
   → DownloadWorker(download_file)         # фон: стрим в %APPDATA%/downloads/<file_id>/
-        прогресс → DownloadDialog         # процент, МБ, скорость, «Отмена»
+        прогресс → DownloadsPanel         # общая панель внизу окна: %, МБ/с, «Отмена»
   → ModManager.install_download()           # .vpk напрямую или распаковка архива
   → game/citadel/addons/                    # копирование .vpk (+ части многотомных)
   → ModManager.ensure_mods_search_path()    # Game citadel/addons в gameinfo.gi
-  → installed.json += метаданные          # mod_id, автор, file_id, дата
+  → installed.json += метаданные          # mod_id, model, category, автор, file_id, дата
   → карточка «Установлен» + сигнал installed_changed
   → (настройка) steam://rungameid/1422450 # запуск игры после установки
 ```

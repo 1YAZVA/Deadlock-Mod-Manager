@@ -62,6 +62,8 @@ class InstalledMod:
     preview_url: str = ""
     installed_at: str = ""
     file_id: int | None = None
+    model: str = "Mod"          # Mod / Sound — какой раздел GameBanana
+    category: str = ""          # Skins, HUD, Аудио …
     # Все наборы VPK одного мода (мод может состоять из нескольких файлов,
     # например pak03_dir.vpk + pak06_dir.vpk). Первый — основной.
     file_names: list[str] = field(default_factory=list)
@@ -490,6 +492,8 @@ class ModManager:
                     preview_url=pick("preview_url"),
                     installed_at=pick("installed_at"),
                     file_id=first["meta"].get("file_id"),
+                    model=pick("model") or "Mod",
+                    category=pick("category"),
                     file_names=[item["base"] for item in items],
                 )
             )
@@ -607,6 +611,8 @@ class ModManager:
             preview_url=meta.get("preview_url", ""),
             installed_at=meta.get("installed_at", ""),
             file_id=meta.get("file_id"),
+            model=meta.get("model", "Mod") or "Mod",
+            category=meta.get("category", ""),
             file_names=[new_base],
         )
 

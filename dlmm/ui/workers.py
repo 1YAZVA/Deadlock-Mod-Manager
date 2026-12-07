@@ -45,6 +45,7 @@ class CatalogLoader(QThread):
         per_page: int = 24,
         sort: str = "Generic_MostLiked",
         category_id: int | None = None,
+        kind: str = "mod",
         parent=None,
     ) -> None:
         super().__init__(parent)
@@ -53,15 +54,21 @@ class CatalogLoader(QThread):
         self._per_page = per_page
         self._sort = sort
         self._category_id = category_id
+        self._kind = kind
 
     def run(self) -> None:
         try:
-            records, total = self._client.list_mods(
-                self._page,
-                self._per_page,
-                sort=self._sort,
-                category_id=self._category_id,
-            )
+            if self._kind == "sound":
+                records, total = self._client.list_sounds(
+                    self._page, self._per_page, sort=self._sort
+                )
+            else:
+                records, total = self._client.list_mods(
+                    self._page,
+                    self._per_page,
+                    sort=self._sort,
+                    category_id=self._category_id,
+                )
         except Exception as exc:  # noqa: BLE001
             self.err.emit(str(exc))
             return
@@ -75,18 +82,32 @@ class SearchLoader(QThread):
     got = pyqtSignal(list, int)  # records, всего
     err = pyqtSignal(str)
 
-    def __init__(self, client, query: str, page: int, per_page: int = 15, parent=None) -> None:
+    def __init__(
+        self,
+        client,
+        query: str,
+        page: int,
+        per_page: int = 15,
+        kind: str = "mod",
+        parent=None,
+    ) -> None:
         super().__init__(parent)
         self._client = client
         self._query = query
         self._page = page
         self._per_page = per_page
+        self._kind = kind
 
     def run(self) -> None:
         try:
-            records, total = self._client.search_mods(
-                self._query, self._page, self._per_page
-            )
+            if self._kind == "sound":
+                records, total = self._client.search_sounds(
+                    self._query, self._page, self._per_page
+                )
+            else:
+                records, total = self._client.search_mods(
+                    self._query, self._page, self._per_page
+                )
         except Exception as exc:  # noqa: BLE001
             self.err.emit(str(exc))
             return
