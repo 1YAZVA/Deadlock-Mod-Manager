@@ -15,6 +15,7 @@ from PyQt6.QtWidgets import QApplication, QMessageBox, QSystemTrayIcon
 from dlmm import __app_name__, __version__
 from dlmm.api.gamebanana import GameBananaClient, parse_mmdl_url
 from dlmm.config import APP_ID, Settings, log_path
+from dlmm.core.collection import parse_collection_link
 from dlmm.core.mods import ModManager
 from dlmm.paths import asset
 from dlmm.ui.main_window import MainWindow, _default_logo
@@ -65,8 +66,12 @@ def _window_icon():
 
 
 def _pending_urls(args: list[str]) -> list[str]:
-    """Ссылки deadlock-mod-manager:// из командной строки (или обычные mmdl)."""
-    return [arg for arg in args[1:] if parse_mmdl_url(arg)]
+    """Ссылки deadlock-mod-manager:// из командной строки (моды и сборки)."""
+    return [
+        arg
+        for arg in args[1:]
+        if parse_mmdl_url(arg) or parse_collection_link(arg)
+    ]
 
 
 def _single_instance(urls: list[str]):
@@ -109,7 +114,7 @@ def _handle_socket_message(window: MainWindow, text: str) -> None:
         if not line or line == "show":
             continue
         logger.info("Ссылка из второго экземпляра: %s", line)
-        if window.handle_mmdl_url(line):
+        if window.handle_collection_url(line) or window.handle_mmdl_url(line):
             handled = True
     if not handled:
         logger.info("Локальное сообщение без ссылки: %r", text[:200])
@@ -194,7 +199,13 @@ def main(argv: list[str] | None = None) -> int:
     if urls:
         window.show()
         for url in urls:
-            QTimer.singleShot(400, lambda u=url: window.handle_mmdl_url(u))
+            QTimer.singleShot(
+                400,
+                lambda u=url: (
+                    window.handle_collection_url(u)
+                    or window.handle_mmdl_url(u)
+                ),
+            )
     elif start_hidden:
         window.hide()
     else:

@@ -16,6 +16,7 @@ from PyQt6.QtNetwork import (
 )
 from PyQt6.QtWidgets import (
     QAbstractItemView,
+    QApplication,
     QDialog,
     QFrame,
     QGridLayout,
@@ -26,6 +27,7 @@ from PyQt6.QtWidgets import (
     QListWidgetItem,
     QListView,
     QMessageBox,
+    QPlainTextEdit,
     QPushButton,
     QScrollArea,
     QStyledItemDelegate,
@@ -46,6 +48,7 @@ from dlmm.api.gamebanana import (
 )
 from dlmm.config import MOD_CATEGORIES, MOD_SORTS, app_data_dir
 from dlmm.core import steam
+from dlmm.core.collection import CollectionItem, parse_collection
 from dlmm.core.mods import ModError
 from dlmm.ui.widgets import (
     FlowLayout,
@@ -155,6 +158,16 @@ class ModsPage(QWidget):
         self._pending_choose: list[tuple[ModRecord, dict]] = []
         self._audio_mode = False
         self._downloads_panel = None
+        # Очередь импортированной сборки: моды скачиваются по одному,
+        # чтобы не забивать канал и общую панель загрузок.
+        self._collection_queue: list[CollectionItem] = []
+        self._collection_workers: set[ApiWorker] = set()
+        self._collection_running = False
+        self._collection_total = 0
+        self._collection_done = 0
+        self._collection_ok = 0
+        self._collection_skipped = 0
+        self._collection_failed: list[str] = []
 
         # --- фильтры каталога (как на deadlockru.ru)
         self._sort = MOD_SORTS[0][1]
@@ -193,6 +206,14 @@ class ModsPage(QWidget):
         titles.addStretch(1)
         head.addLayout(titles)
         head.addStretch(1)
+        self._import_btn = QPushButton("Импорт сборки")
+        self._import_btn.setObjectName("gold")
+        self._import_btn.setToolTip(
+            "Вставьте сборку, присланную другим игроком: менеджер скачает "
+            "и установит все моды по очереди."
+        )
+        self._import_btn.clicked.connect(lambda: self.open_import_dialog())
+        head.addWidget(self._import_btn)
         self._refresh_btn = QPushButton("Обновить")
         self._refresh_btn.clicked.connect(self.refresh)
         head.addWidget(self._refresh_btn)
@@ -1291,6 +1312,307 @@ class ModsPage(QWidget):
         dialog.exec()
         return chosen[0]
 
+    # ------------------------------------------------------------- сборки
+    def open_import_dialog(self, prefill: str = "") -> None:
+        """Окно импорта сборки: вставить текст/ссылку и скачать всё подряд."""
+        if not prefill:
+            # Если игрок уже скопировал сборку, подставляем её сразу.
+            clipboard = QApplication.clipboard().text()
+            if parse_collection(clipboard):
+                prefill = clipboard
+        dialog = QDialog(self)
+        dialog.setWindowTitle("Импорт сборки модов")
+        dialog.setSizeGripEnabled(True)
+        layout = QVBoxLayout(dialog)
+        layout.setContentsMargins(18, 16, 18, 14)
+        layout.setSpacing(10)
+
+        title = QLabel("Вставьте сборку")
+        title.setObjectName("h2")
+        layout.addWidget(title)
+
+        hint = QLabel(
+            "Сборка — это текст или ссылка от другого игрока. Менеджер "
+            "скачает и установит все моды по очереди; прогресс будет внизу "
+            "окна. Уже установленные моды пропускаются."
+        )
+        hint.setObjectName("dim")
+        hint.setWordWrap(True)
+        layout.addWidget(hint)
+
+        editor = QPlainTextEdit()
+        editor.setPlaceholderText(
+            "Вставьте сюда текст сборки или ссылку "
+            "deadlock-mod-manager://collection/…"
+        )
+        editor.setMinimumHeight(120)
+        editor.setMaximumHeight(180)
+        if prefill:
+            editor.setPlainText(prefill)
+        layout.addWidget(editor)
+
+        info = QLabel()
+        info.setObjectName("dim")
+        info.setWordWrap(True)
+        layout.addWidget(info)
+
+        preview = QListWidget()
+        preview.setSelectionMode(
+            QAbstractItemView.SelectionMode.NoSelection
+        )
+        preview.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        preview.setWordWrap(True)
+        preview.setHorizontalScrollBarPolicy(
+            Qt.ScrollBarPolicy.ScrollBarAlwaysOff
+        )
+        preview.setMinimumHeight(120)
+        layout.addWidget(preview, 1)
+
+        installed = {
+            (mod.model.casefold(), mod.mod_id): mod.file_id
+            for mod in self._mods.list_installed()
+            if mod.mod_id is not None
+        }
+        state: dict[str, list[CollectionItem]] = {"items": []}
+
+        def refresh() -> None:
+            items = parse_collection(editor.toPlainText())
+            state["items"] = items
+            preview.clear()
+            already = 0
+            for item in items:
+                noun = "Звук" if item.model.casefold() == "sound" else "Мод"
+                bits = [item.title]
+                if item.category:
+                    bits.append(item.category)
+                if item.key in installed and (
+                    item.file_id is None
+                    or installed[item.key] == item.file_id
+                ):
+                    already += 1
+                    bits.append("уже установлен")
+                preview.addItem(f"{noun} · " + " · ".join(bits))
+            if not editor.toPlainText().strip():
+                info.setText("Сборка пока не вставлена.")
+            elif not items:
+                info.setText(
+                    "Не удалось распознать сборку. Скопируйте текст целиком — "
+                    "вместе со строками, которые начинаются с «#»."
+                )
+            else:
+                text = f"Модов в сборке: {len(items)}"
+                if already:
+                    text += f" · уже установлено: {already}"
+                info.setText(text)
+            start.setEnabled(bool(items))
+
+        row = QHBoxLayout()
+        row.addStretch(1)
+        start = QPushButton("Скачать все")
+        start.setObjectName("primary")
+        cancel = QPushButton("Отмена")
+        cancel.setObjectName("danger")
+        row.addWidget(start)
+        row.addWidget(cancel)
+        layout.addLayout(row)
+
+        chosen: list[CollectionItem] = []
+
+        def accept() -> None:
+            if not state["items"]:
+                return
+            chosen.extend(state["items"])
+            dialog.accept()
+
+        editor.textChanged.connect(refresh)
+        start.clicked.connect(accept)
+        cancel.clicked.connect(dialog.reject)
+        refresh()
+
+        dialog.resize(680, 560)
+        dialog.setMinimumSize(480, 420)
+        dialog.exec()
+        if chosen:
+            self.install_collection(chosen)
+
+    def install_collection(self, items: list[CollectionItem]) -> None:
+        """Ставит сборку в очередь: по одному моду, без ручных окон выбора."""
+        items = [item for item in items if item.mod_id > 0]
+        if not items:
+            return
+        if self._collection_running:
+            self._notify("Сборка уже устанавливается — дождитесь окончания.")
+            return
+        unique: list[CollectionItem] = []
+        seen: set[tuple[str, int]] = set()
+        for item in items:
+            if item.key in seen:
+                continue
+            seen.add(item.key)
+            unique.append(item)
+        installed = {
+            (mod.model.casefold(), mod.mod_id): mod.file_id
+            for mod in self._mods.list_installed()
+            if mod.mod_id is not None
+        }
+
+        def already_present(item: CollectionItem) -> bool:
+            if item.key not in installed:
+                return False
+            current = installed[item.key]
+            # Если в сборке указан конкретный файл, а установлен другой —
+            # это обновление мода, а не повод пропустить его.
+            return item.file_id is None or current == item.file_id
+
+        pending = [item for item in unique if not already_present(item)]
+        skipped = len(unique) - len(pending)
+        if not pending:
+            self._notify("Все моды из сборки уже установлены.", ms=12000)
+            return
+        self._collection_queue = pending
+        self._collection_total = len(pending)
+        self._collection_done = 0
+        self._collection_ok = 0
+        self._collection_skipped = skipped
+        self._collection_failed = []
+        self._collection_running = True
+        self._notify(
+            f"Сборка: {len(pending)} модов, начинаю установку…", ms=15000
+        )
+        self._install_next_collection_item()
+
+    def _install_next_collection_item(self) -> None:
+        if not self._collection_running:
+            return
+        if not self._collection_queue:
+            self._finish_collection()
+            return
+        item = self._collection_queue.pop(0)
+        record = ModRecord(
+            mod_id=item.mod_id,
+            name=item.title,
+            model=item.model,
+            author=item.author,
+            category=item.category,
+        )
+        fn = (
+            self._client.get_sound_profile
+            if item.model.casefold() == "sound"
+            else self._client.get_mod_profile
+        )
+        worker = ApiWorker(fn, item.mod_id, parent=self)
+        self._collection_workers.add(worker)
+        worker.ok.connect(
+            lambda profile, it=item, rec=record: self._on_collection_profile(
+                it, rec, profile
+            )
+        )
+        worker.err.connect(
+            lambda message, it=item: self._on_collection_profile_error(
+                it, message
+            )
+        )
+        worker.finished.connect(
+            lambda w=worker: self._cleanup_collection_worker(w)
+        )
+        worker.start()
+        number = self._collection_done + 1
+        self._notify(
+            f"Сборка {number}/{self._collection_total}: «{item.title}»…",
+            ms=15000,
+        )
+
+    def _on_collection_profile(
+        self, item: CollectionItem, record: ModRecord, profile: dict
+    ) -> None:
+        files: list[ModFile] = profile.get("files") or []
+        if not files:
+            self._collection_failed.append(item.title)
+            self._collection_done += 1
+            self._notify(
+                f"Сборка: у «{item.title}» нет файлов для скачивания.",
+                ms=12000,
+            )
+            QTimer.singleShot(0, self._install_next_collection_item)
+            return
+        target = None
+        if item.file_id is not None:
+            target = next(
+                (f for f in files if f.file_id == item.file_id), None
+            )
+        if target is None:
+            # Автор мог перезалить файл — берём первый, а не открываем окно.
+            target = files[0]
+        if not self._start_download(record, profile, target, collection=True):
+            # Этот файл уже качается вручную — не дублируем и идём дальше.
+            self._collection_done += 1
+            self._collection_skipped += 1
+            self._notify(
+                f"Сборка: «{item.title}» уже скачивается, пропускаю.",
+                ms=12000,
+            )
+            QTimer.singleShot(0, self._install_next_collection_item)
+
+    def _on_collection_profile_error(
+        self, item: CollectionItem, message: str
+    ) -> None:
+        self._collection_failed.append(item.title)
+        self._collection_done += 1
+        text = self._friendly_error(message)
+        logger.warning(
+            "Сборка: не удалось получить профиль «%s»: %s", item.title, message
+        )
+        self._notify(
+            f"Сборка: не удалось «{item.title}»: {text}", ms=15000
+        )
+        QTimer.singleShot(0, self._install_next_collection_item)
+
+    def _cleanup_collection_worker(self, worker: ApiWorker) -> None:
+        self._collection_workers.discard(worker)
+        worker.deleteLater()
+
+    def _advance_collection(self, entry: dict) -> None:
+        """Вызывается после завершения загрузки мода из сборки."""
+        if not entry.get("collection"):
+            return
+        name = entry["ctx"][0].name
+        if entry.get("cancelled"):
+            self._collection_queue.clear()
+            self._collection_running = False
+            self._notify(
+                f"Сборка остановлена: установлено "
+                f"{self._collection_ok} из {self._collection_total}.",
+                ms=15000,
+            )
+            return
+        self._collection_done += 1
+        if entry.get("done") and not entry.get("failed"):
+            self._collection_ok += 1
+        else:
+            self._collection_failed.append(name)
+        if self._collection_done < self._collection_total:
+            self._notify(
+                f"Сборка: {self._collection_ok} из {self._collection_total} "
+                "установлено…",
+                ms=12000,
+            )
+        QTimer.singleShot(0, self._install_next_collection_item)
+
+    def _finish_collection(self) -> None:
+        self._collection_running = False
+        text = (
+            f"Сборка готова: {self._collection_ok} из "
+            f"{self._collection_total} установлено."
+        )
+        if self._collection_skipped:
+            text += f" Уже были: {self._collection_skipped}."
+        if self._collection_failed:
+            failed = ", ".join(self._collection_failed[:4])
+            if len(self._collection_failed) > 4:
+                failed += f" и ещё {len(self._collection_failed) - 4}"
+            text += f" Не удалось: {failed}."
+        self._notify(text, ms=25000)
+
     def _is_downloading(self, file_id: int) -> bool:
         """Идёт ли уже скачивание этого файла (file_id уникален)."""
         return any(
@@ -1313,13 +1635,17 @@ class ModsPage(QWidget):
             worker.cancel()
 
     def _start_download(
-        self, record: ModRecord, profile: dict, file_item: ModFile
-    ) -> None:
+        self,
+        record: ModRecord,
+        profile: dict,
+        file_item: ModFile,
+        collection: bool = False,
+    ) -> bool:
         # Загрузки не блокируют каталог: прогресс идёт в общей панели внизу
         # окна (как в Steam), отдельных окон больше нет.
         if self._is_downloading(file_item.file_id):
             self._notify(f"«{record.name}» уже скачивается.")
-            return
+            return False
         name = safe_filename(file_item.name, fallback=f"mod_{file_item.file_id}.vpk")
         dest = app_data_dir() / "downloads" / str(file_item.file_id) / name
 
@@ -1347,8 +1673,10 @@ class ModsPage(QWidget):
             "done": False,
             "failed": False,
             "cancelled": False,
+            "collection": collection,
         }
         worker.start()
+        return True
 
     def _on_download_progress(self, token: int, done: int, total: int) -> None:
         if self._downloads_panel is not None:
@@ -1421,6 +1749,10 @@ class ModsPage(QWidget):
         worker = entry.get("worker")
         if worker is not None:
             worker.deleteLater()
+        # Сборка идёт строго по одному моду: следующий запускаем после
+        # завершения текущего — успешного, ошибочного или отменённого.
+        if entry.get("collection"):
+            self._advance_collection(entry)
         panel = self._downloads_panel
         if panel is None:
             return
@@ -1618,6 +1950,8 @@ class ModsPage(QWidget):
     def shutdown(self) -> None:
         """Останавливает фоновые операции при выходе из приложения."""
         self._pending_choose.clear()
+        self._collection_queue.clear()
+        self._collection_running = False
         for entry in self._downloads.values():
             worker = entry.get("worker")
             if worker is not None:
@@ -1628,6 +1962,7 @@ class ModsPage(QWidget):
             self._categories_worker,
             self._heroes_worker,
             *self._profile_workers.values(),
+            *self._collection_workers,
             *(entry.get("worker") for entry in self._downloads.values()),
         ]
         for worker in workers:

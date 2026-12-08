@@ -154,11 +154,12 @@ QLabel#badge { background: rgba(200, 169, 106, 0.14); color: {ACCENT};
     padding: 2px 8px; font-size: 10px; font-weight: 600; }
 QScrollArea#heroScroll { background: transparent; border: none; }
 
-QLineEdit, QComboBox, QSpinBox { background: {CARD};
+QLineEdit, QComboBox, QSpinBox, QPlainTextEdit { background: {CARD};
     border: 1px solid {BORDER}; border-radius: 8px; padding: 8px 10px;
     color: {TEXT}; selection-background-color: {ACCENT};
     selection-color: {ON_ACCENT}; }
-QLineEdit:focus, QComboBox:focus, QSpinBox:focus { border-color: {ACCENT}; }
+QLineEdit:focus, QComboBox:focus, QSpinBox:focus, QPlainTextEdit:focus {
+    border-color: {ACCENT}; }
 QComboBox::drop-down { border: none; width: 22px; }
 QComboBox::down-arrow { image: none; border-left: 5px solid transparent;
     border-right: 5px solid transparent; border-top: 6px solid {DIM};

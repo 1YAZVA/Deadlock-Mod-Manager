@@ -2,15 +2,21 @@
 """Страница «Установленные»: включение/отключение и удаление модов."""
 from __future__ import annotations
 
+from pathlib import Path
+
 from PyQt6.QtCore import QSize, Qt, QTimer, QUrl, pyqtSignal
 from PyQt6.QtGui import QColor, QIcon, QPainter, QPixmap
 from PyQt6.QtNetwork import QNetworkAccessManager, QNetworkDiskCache, QNetworkRequest
 from PyQt6.QtWidgets import (
+    QApplication,
+    QCheckBox,
     QDialog,
+    QFileDialog,
     QHBoxLayout,
     QHeaderView,
     QLabel,
     QMessageBox,
+    QPlainTextEdit,
     QPushButton,
     QTableWidget,
     QTableWidgetItem,
@@ -21,6 +27,12 @@ from PyQt6.QtWidgets import (
 from dlmm import __version__
 from dlmm.config import app_data_dir
 from dlmm.core import steam
+from dlmm.core.collection import (
+    CollectionItem,
+    encode_collection,
+    encode_collection_link,
+    items_from_installed,
+)
 from dlmm.core.mods import InstalledMod, ModError, ModManager
 from dlmm.core.system import open_in_explorer, open_url
 from dlmm.ui.theme import DIM, OK
@@ -37,6 +49,7 @@ class InstalledPage(QWidget):
     """Список .vpk в game/citadel/addons с действиями."""
 
     changed = pyqtSignal()  # моды включили/отключили/удалили
+    import_requested = pyqtSignal(str)  # вставить сборку (пустая строка = из буфера)
 
     def __init__(
         self,
@@ -85,8 +98,23 @@ class InstalledPage(QWidget):
         head.addSpacing(10)
         head.addWidget(self._count_label)
         head.addStretch(1)
+        self._share_btn = QPushButton("Поделиться сборкой")
+        self._share_btn.setObjectName("gold")
+        self._share_btn.setToolTip(
+            "Скопировать список установленных модов — другом сможет "
+            "вставить его в «Импорт сборки» и скачать всё сразу."
+        )
+        self._share_btn.clicked.connect(self._share_collection)
+        self._import_btn = QPushButton("Импорт сборки")
+        self._import_btn.setToolTip(
+            "Вставить сборку, присланную другим игроком, и установить "
+            "все моды по очереди."
+        )
+        self._import_btn.clicked.connect(lambda: self.import_requested.emit(""))
         refresh_btn = QPushButton("Обновить")
         refresh_btn.clicked.connect(self.refresh)
+        head.addWidget(self._share_btn)
+        head.addWidget(self._import_btn)
         head.addWidget(refresh_btn)
         root.addLayout(head)
 
@@ -341,6 +369,140 @@ class InstalledPage(QWidget):
                 if enabled
                 else "Все моды отключены. Запустите игру и проверьте камеру."
             )
+
+    def _share_collection(self) -> None:
+        all_mods = self._mods.list_installed()
+        if not all_mods:
+            QMessageBox.information(
+                self,
+                "Поделиться сборкой",
+                "Сначала установите хотя бы один мод — тогда сборкой можно "
+                "поделиться.",
+            )
+            return
+
+        dialog = QDialog(self)
+        dialog.setWindowTitle("Поделиться сборкой")
+        dialog.setSizeGripEnabled(True)
+        layout = QVBoxLayout(dialog)
+        layout.setContentsMargins(18, 16, 18, 14)
+        layout.setSpacing(10)
+
+        title = QLabel("Сборка установленных модов")
+        title.setObjectName("h2")
+        layout.addWidget(title)
+
+        hint = QLabel(
+            "Сборка — это список модов, а не сами файлы. Отправьте текст или "
+            "ссылку другу: он вставит её в «Импорт сборки», и менеджер "
+            "скачает моды с GameBanana по очереди."
+        )
+        hint.setObjectName("dim")
+        hint.setWordWrap(True)
+        layout.addWidget(hint)
+
+        include_disabled = QCheckBox("Включать отключённые моды")
+        layout.addWidget(include_disabled)
+
+        editor = QPlainTextEdit()
+        editor.setReadOnly(True)
+        editor.setMinimumHeight(170)
+        layout.addWidget(editor, 1)
+
+        status = QLabel()
+        status.setObjectName("dim")
+        status.setWordWrap(True)
+        layout.addWidget(status)
+
+        row = QHBoxLayout()
+        row.addStretch(1)
+        copy_btn = QPushButton("Копировать текст")
+        copy_btn.setObjectName("primary")
+        link_btn = QPushButton("Копировать ссылку")
+        link_btn.setObjectName("gold")
+        save_btn = QPushButton("Сохранить .txt")
+        close_btn = QPushButton("Закрыть")
+        row.addWidget(copy_btn)
+        row.addWidget(link_btn)
+        row.addWidget(save_btn)
+        row.addWidget(close_btn)
+        layout.addLayout(row)
+
+        state: dict[str, list[CollectionItem]] = {"items": []}
+
+        def refresh() -> None:
+            chosen = [
+                mod
+                for mod in all_mods
+                if include_disabled.isChecked() or mod.enabled
+            ]
+            items = items_from_installed(chosen)
+            state["items"] = items
+            editor.setPlainText(
+                encode_collection(items)
+                if items
+                else "# В сборке нет модов — включите хотя бы один."
+            )
+            text = f"Модов в сборке: {len(items)}"
+            if not include_disabled.isChecked():
+                hidden = sum(
+                    1
+                    for mod in all_mods
+                    if not mod.enabled and mod.mod_id is not None
+                )
+                if hidden:
+                    text += f" · отключённых пропущено: {hidden}"
+            manual = sum(1 for mod in all_mods if mod.mod_id is None)
+            if manual:
+                text += f" · без ссылки GameBanana (не переносятся): {manual}"
+            text += (
+                " · текст работает всегда, ссылка — при включённой "
+                "ассоциации протокола."
+            )
+            status.setText(text)
+            for button in (copy_btn, link_btn, save_btn):
+                button.setEnabled(bool(items))
+
+        def copy_text() -> None:
+            QApplication.clipboard().setText(editor.toPlainText())
+            status.setText(
+                "Текст сборки скопирован. Отправьте его другу одним сообщением."
+            )
+
+        def copy_link() -> None:
+            link = encode_collection_link(state["items"])
+            QApplication.clipboard().setText(link)
+            status.setText(
+                "Ссылка скопирована. Друг откроет её — менеджер покажет "
+                "импорт сборки."
+            )
+
+        def save_file() -> None:
+            path, _filter = QFileDialog.getSaveFileName(
+                dialog,
+                "Сохранить сборку",
+                "deadlock-сборка.txt",
+                "Текстовый файл (*.txt);;Все файлы (*)",
+            )
+            if not path:
+                return
+            try:
+                Path(path).write_text(editor.toPlainText(), encoding="utf-8")
+            except OSError as exc:
+                QMessageBox.warning(dialog, "Не удалось сохранить", str(exc))
+                return
+            status.setText(f"Сборка сохранена: {path}")
+
+        include_disabled.toggled.connect(refresh)
+        copy_btn.clicked.connect(copy_text)
+        link_btn.clicked.connect(copy_link)
+        save_btn.clicked.connect(save_file)
+        close_btn.clicked.connect(dialog.accept)
+        refresh()
+
+        dialog.resize(720, 540)
+        dialog.setMinimumSize(520, 420)
+        dialog.exec()
 
     def _show_camera_help(self) -> None:
         """Подсказка по «сломанной камере» после обновлений Deadlock."""

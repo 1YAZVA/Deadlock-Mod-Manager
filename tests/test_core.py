@@ -18,7 +18,15 @@ from dlmm.api.gamebanana import (
     safe_filename,
 )
 from dlmm.config import Settings
-from dlmm.core.mods import ModError, ModManager
+from dlmm.core.collection import (
+    CollectionItem,
+    encode_collection,
+    encode_collection_link,
+    items_from_installed,
+    parse_collection,
+    parse_collection_link,
+)
+from dlmm.core.mods import InstalledMod, ModError, ModManager
 
 
 class AppDataMixin(unittest.TestCase):
@@ -99,6 +107,106 @@ class UrlParsingTests(unittest.TestCase):
             "https://images.gamebanana.com/img/ss/mods/530-90_x.jpg",
         )
         self.assertEqual(first_image_url(None), "")
+
+
+class CollectionTests(unittest.TestCase):
+    """Сборка модов: текст/ссылка туда-обратно и терпимый разбор."""
+
+    def _items(self) -> list[CollectionItem]:
+        return [
+            CollectionItem(
+                mod_id=599927,
+                model="Mod",
+                file_id=1854983,
+                name="Yamato redesign | NEW",
+                author="Kirill Senzu",
+                category="Skins",
+            ),
+            CollectionItem(
+                mod_id=85733,
+                model="Sound",
+                name="Maroon 5\nAnimals",
+                category="Аудио",
+            ),
+        ]
+
+    def test_text_roundtrip(self) -> None:
+        text = encode_collection(self._items())
+        parsed = parse_collection(text)
+        self.assertEqual(len(parsed), 2)
+        self.assertEqual(parsed[0].mod_id, 599927)
+        self.assertEqual(parsed[0].file_id, 1854983)
+        self.assertEqual(parsed[0].name, "Yamato redesign / NEW")
+        self.assertEqual(parsed[1].model, "Sound")
+        self.assertEqual(parsed[1].name, "Maroon 5 Animals")
+        self.assertIsNone(parsed[1].file_id)
+
+    def test_link_roundtrip(self) -> None:
+        link = encode_collection_link(self._items())
+        self.assertTrue(link.startswith("deadlock-mod-manager://collection/"))
+        parsed = parse_collection_link(link)
+        self.assertEqual([item.key for item in parsed], [
+            ("mod", 599927),
+            ("sound", 85733),
+        ])
+        self.assertEqual(parsed[0].file_id, 1854983)
+
+    def test_parse_links_and_noise(self) -> None:
+        text = (
+            "Смотри мою сборку:\n"
+            "https://gamebanana.com/mods/111\n"
+            "https://gamebanana.com/sounds/222\n"
+            "# комментарий\n"
+            "111\n"
+        )
+        parsed = parse_collection(text)
+        self.assertEqual([(item.model, item.mod_id) for item in parsed], [
+            ("Mod", 111),
+            ("Sound", 222),
+        ])
+
+    def test_broken_link_is_ignored(self) -> None:
+        self.assertEqual(
+            parse_collection("deadlock-mod-manager://collection/not-base64"),
+            [],
+        )
+        self.assertEqual(parse_collection_link("https://example.com"), [])
+
+    def test_items_from_installed_deduplicates(self) -> None:
+        mods = [
+            InstalledMod(
+                file_name="pak01_dir.vpk",
+                path=Path("pak01_dir.vpk"),
+                size=1,
+                enabled=True,
+                mod_id=1,
+                mod_name="A",
+                model="mod",
+                category="Skins",
+                file_id=10,
+            ),
+            InstalledMod(
+                file_name="pak02_dir.vpk",
+                path=Path("pak02_dir.vpk"),
+                size=1,
+                enabled=True,
+                mod_id=1,
+                mod_name="A",
+                model="Mod",
+                file_id=10,
+            ),
+            InstalledMod(
+                file_name="pak03_dir.vpk",
+                path=Path("pak03_dir.vpk"),
+                size=1,
+                enabled=True,
+                mod_name="Без id",
+            ),
+        ]
+        items = items_from_installed(mods)
+        self.assertEqual(len(items), 1)
+        self.assertEqual(items[0].model, "Mod")
+        self.assertEqual(items[0].file_id, 10)
 
 
 class ModManagerTests(AppDataMixin):

@@ -56,13 +56,14 @@ flowchart LR
 | `dlmm/api/gamebanana.py` | HTTP-клиент apiv11: лента, профиль мода, стриминговое скачивание с прогрессом/отменой; парсер ссылок `mmdl` |
 | `dlmm/core/steam.py` | `SteamPath` из реестра, библиотеки из `libraryfolders.vdf`, поиск `Citadel`, `steam://rungameid/1422450`, опрос процесса игры (psutil) |
 | `dlmm/core/mods.py` | установка `.vpk` и архивов (`.zip`, `.rar`, `.7z`), многотомные VPK, включение/отключение (`.vpk.off`), **Vanilla** (переименование папки addons), база метаданных |
+| `dlmm/core/collection.py` | сборки модов: снимок установленных в текст/ссылку `deadlock-mod-manager://collection/…`, устойчивый разбор чужого текста, дедупликация |
 | `dlmm/core/gameinfo.py` | правка `game/citadel/gameinfo.gi`: добавляет `Game citadel/addons` и `Mod`/`Write` в блок `SearchPaths`, не трогая остальной файл; резервная копия `.dlmm.bak` |
 | `dlmm/core/system.py` | автозапуск с Windows (HKCU Run), регистрация/удаление протокола `deadlock-mod-manager://`, открытие папок/ссылок |
-| `dlmm/ui/main_window.py` | окно: сайдбар (логотип, навигация, кнопки игры), страницы, Vanilla-вотчер, перехват закрытия окна |
+| `dlmm/ui/main_window.py` | окно: сайдбар (логотип, навигация, кнопки игры), страницы, Vanilla-вотчер, перехват закрытия окна, ссылки на сборки |
 | `dlmm/ui/tray.py` | иконка трея + контекстное меню + всплывающие сообщения |
-| `dlmm/ui/mods_page.py` | каталог: пагинация ленты, поиск, превью (QNetworkAccessManager), режим «Аудио» (Sound/Index), выбор файла, запуск загрузок |
+| `dlmm/ui/mods_page.py` | каталог: пагинация ленты, поиск, превью (QNetworkAccessManager), режим «Аудио» (Sound/Index), выбор файла, запуск загрузок, очередь импорта сборки |
 | `dlmm/ui/downloads_panel.py` | единая панель загрузок внизу окна: строки с прогрессом, скоростью, «Отмена»/«Повторить», сворачивание |
-| `dlmm/ui/installed_page.py` | таблица установленных модов + действия, безопасный режим и помощь с камерой |
+| `dlmm/ui/installed_page.py` | таблица установленных модов + действия, безопасный режим, помощь с камерой, экспорт сборки |
 | `dlmm/ui/settings_page.py` | форма настроек, проверка API, применение системных настроек |
 | `dlmm/ui/theme.py` | палитра и глобальный QSS (включая стили панели загрузок) |
 | `dlmm/ui/widgets.py` | `ModCard` (мод и звук), `FlowLayout`, форматтеры размеров |
@@ -86,7 +87,31 @@ ModCard.клик → ModsPage._on_install_clicked(record)
   → (настройка) steam://rungameid/1422450 # запуск игры после установки
 ```
 
-### 1a. Почему моды перестают работать после обновления
+### 1a. Сборки модов
+
+```
+«Поделиться сборкой» → core.collection.items_from_installed(list_installed)
+  → encode_collection()        # текст: model|mod_id|file_id|name|author|category
+  → encode_collection_link()   # zlib + base64 → deadlock-mod-manager://collection/…
+  → буфер обмена / .txt / ссылка в мессенджер
+
+другой игрок:
+«Импорт сборки» (или ссылка collection) → parse_collection()
+  → уже установленные (model, mod_id) пропускаются
+  → ModsPage.install_collection(): очередь по одному моду
+        ApiWorker(get_mod_profile | get_sound_profile)
+        → выбранный file_id или первый файл
+        → DownloadWorker → DownloadsPanel (общий прогресс)
+        → _on_download_finished() → следующий мод
+  → итог: установлено N из M, ошибки перечислены
+```
+
+Сборка хранит только id модов и выбранный файл, а не сами VPK: текст можно
+отправить в мессенджере, а установка всегда идёт с актуальной версией
+GameBanana. Ссылка обрабатывается тем же протоколом `deadlock-mod-manager://`,
+что и установка «в 1 клик».
+
+### 1b. Почему моды перестают работать после обновления
 
 Steam заменяет `game/citadel/gameinfo.gi` при обновлениях Deadlock и при
 проверке целостности. В новом файле нет строки `Game citadel/addons`, поэтому

@@ -23,6 +23,7 @@ from dlmm import __version__
 from dlmm.api.gamebanana import parse_mmdl_url
 from dlmm.config import Settings
 from dlmm.core import steam
+from dlmm.core.collection import parse_collection_link
 from dlmm.core.mods import ModError, ModManager
 from dlmm.core.updater import (
     UpdateError,
@@ -114,6 +115,7 @@ class MainWindow(QMainWindow):
         self._mods_page.set_downloads_panel(self._downloads_panel)
         self._mods_page.installed_changed.connect(self._installed_page.refresh)
         self._installed_page.changed.connect(self._mods_page.sync_installed_state)
+        self._installed_page.import_requested.connect(self._open_collection_import)
         self._settings_page.saved.connect(self._on_settings_saved)
         self._stack.addWidget(self._mods_page)
         self._stack.addWidget(self._installed_page)
@@ -483,6 +485,19 @@ class MainWindow(QMainWindow):
             return False
         self._switch_page(0)
         return self._mods_page.handle_mmdl_url(url)
+
+    def handle_collection_url(self, url: str) -> bool:
+        """Ссылка на сборку: открывает импорт с уже вставленным текстом."""
+        if not parse_collection_link(url):
+            return False
+        self._open_collection_import(url)
+        return True
+
+    def _open_collection_import(self, prefill: str = "") -> None:
+        if not self._ensure_game_path():
+            return
+        self._switch_page(0)
+        self._mods_page.open_import_dialog(prefill)
 
     # ------------------------------------------------------------------- трей
     def set_tray(self, tray) -> None:

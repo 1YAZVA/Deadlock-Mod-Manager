@@ -425,6 +425,104 @@ class ModsLayoutTests(unittest.TestCase):
             self.page._friendly_error("Не удалось распаковать архив мода"),
         )
 
+    def test_collection_queue_skips_installed_and_dedupes(self) -> None:
+        from pathlib import Path
+
+        from dlmm.core.collection import CollectionItem
+        from dlmm.core.mods import InstalledMod
+
+        class _Installed:
+            def list_installed(self):
+                return [
+                    InstalledMod(
+                        file_name="pak01_dir.vpk",
+                        path=Path("pak01_dir.vpk"),
+                        size=1,
+                        enabled=True,
+                        mod_id=1,
+                        model="Mod",
+                    )
+                ]
+
+        self.page._mods = _Installed()
+        calls: list[int] = []
+        self.page._install_next_collection_item = lambda: calls.append(1)
+        self.page.install_collection(
+            [
+                CollectionItem(mod_id=1, model="Mod"),
+                CollectionItem(mod_id=2, model="Sound"),
+                CollectionItem(mod_id=2, model="Sound"),
+            ]
+        )
+
+        self.assertEqual(calls, [1])
+        self.assertTrue(self.page._collection_running)
+        self.assertEqual(self.page._collection_total, 1)
+        self.assertEqual(self.page._collection_skipped, 1)
+        self.assertEqual(self.page._collection_queue[0].mod_id, 2)
+        self.page._collection_running = False
+        self.page._collection_queue.clear()
+
+    def test_collection_reinstalls_when_file_id_differs(self) -> None:
+        from pathlib import Path
+
+        from dlmm.core.collection import CollectionItem
+        from dlmm.core.mods import InstalledMod
+
+        class _Installed:
+            def list_installed(self):
+                return [
+                    InstalledMod(
+                        file_name="pak01_dir.vpk",
+                        path=Path("pak01_dir.vpk"),
+                        size=1,
+                        enabled=True,
+                        mod_id=7,
+                        model="Mod",
+                        file_id=100,
+                    )
+                ]
+
+        self.page._mods = _Installed()
+        calls: list[int] = []
+        self.page._install_next_collection_item = lambda: calls.append(1)
+        self.page.install_collection(
+            [CollectionItem(mod_id=7, model="Mod", file_id=200)]
+        )
+
+        self.assertEqual(calls, [1])
+        self.assertEqual(self.page._collection_total, 1)
+        self.assertEqual(self.page._collection_skipped, 0)
+        self.page._collection_running = False
+        self.page._collection_queue.clear()
+
+    def test_collection_with_all_installed_does_nothing(self) -> None:
+        from pathlib import Path
+
+        from dlmm.core.collection import CollectionItem
+        from dlmm.core.mods import InstalledMod
+
+        class _Installed:
+            def list_installed(self):
+                return [
+                    InstalledMod(
+                        file_name="pak01_dir.vpk",
+                        path=Path("pak01_dir.vpk"),
+                        size=1,
+                        enabled=True,
+                        mod_id=5,
+                        model="Mod",
+                    )
+                ]
+
+        self.page._mods = _Installed()
+        calls: list[int] = []
+        self.page._install_next_collection_item = lambda: calls.append(1)
+        self.page.install_collection([CollectionItem(mod_id=5, model="Mod")])
+
+        self.assertEqual(calls, [])
+        self.assertFalse(self.page._collection_running)
+
     def test_cancelled_download_marks_row_cancelled(self) -> None:
         from dlmm.api.gamebanana import ModFile, ModRecord
         from dlmm.ui.downloads_panel import DownloadsPanel
