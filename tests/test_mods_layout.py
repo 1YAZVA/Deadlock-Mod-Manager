@@ -309,6 +309,25 @@ class ModsLayoutTests(unittest.TestCase):
         self.assertTrue(self.page._category_buttons[31713].isChecked())
         self.assertFalse(self.page._hero_toggle.isHidden())
 
+    def test_hero_filter_is_sorted_alphabetically(self) -> None:
+        from dlmm.api.gamebanana import CatalogCategory
+
+        self.page._heroes = [
+            CatalogCategory(cat_id=3, name="Seven", count=90),
+            CatalogCategory(cat_id=1, name="Abrams", count=0),
+            CatalogCategory(cat_id=2, name="bebop", count=42),
+        ]
+        self.page._populate_heroes()
+
+        labels = [
+            self.page._hero_buttons[hero_id].text()
+            for hero_id in (0, 1, 2, 3)
+        ]
+        self.assertEqual(labels[0], "Все герои")
+        self.assertTrue(labels[1].startswith("Abrams"))
+        self.assertTrue(labels[2].startswith("bebop"))
+        self.assertTrue(labels[3].startswith("Seven"))
+
     def test_file_picker_scrolls_and_wraps_long_names(self) -> None:
         from unittest import mock
 

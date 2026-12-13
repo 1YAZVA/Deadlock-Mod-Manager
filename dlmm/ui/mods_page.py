@@ -613,7 +613,13 @@ class ModsPage(QWidget):
         self._hero_buttons.clear()
 
         self._add_hero_chip(flow, "Все герои", 0)
-        for hero in self._heroes or []:
+        # API отдаёт героев в порядке популярности/подкатегорий, а не по
+        # алфавиту: сортируем по имени, чтобы список было легко листать.
+        heroes = sorted(
+            self._heroes or [],
+            key=lambda hero: (hero.name.casefold(), hero.cat_id),
+        )
+        for hero in heroes:
             text = (
                 f"{hero.name}  {human_count(hero.count)}"
                 if hero.count
