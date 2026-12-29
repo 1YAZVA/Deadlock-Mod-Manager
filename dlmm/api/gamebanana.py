@@ -418,21 +418,22 @@ class GameBananaClient:
             if not isinstance(raw, dict):
                 continue
             name = str(raw.get("_sName") or "").strip()
-            url = str(raw.get("_sUrl") or "").rstrip("/")
+            url = str(raw.get("_sUrl") or "").split("?", 1)[0].split("#", 1)[0].rstrip("/")
             try:
-                cat_id = int(url.rsplit("/", 1)[-1])
+                # Поле _idRow, если API его отдаёт, надёжнее URL.
+                cat_id = int(raw.get("_idRow") or url.rsplit("/", 1)[-1])
             except (TypeError, ValueError):
                 continue
-            if not name:
+            if not name or cat_id <= 0:
                 continue
-            result.append(
-                CatalogCategory(
-                    cat_id=cat_id,
-                    name=name,
-                    count=int(raw.get("_nItemCount") or 0),
-                )
-            )
-        return result
+            try:
+                count = max(0, int(raw.get("_nItemCount") or 0))
+            except (TypeError, ValueError):
+                count = 0  # отсутствие счётчика не прячет героя
+            result.append(CatalogCategory(cat_id=cat_id, name=name, count=count))
+        if not result:
+            raise GameBananaError("GameBanana вернул пустой список подкатегорий")
+        return list({category.cat_id: category for category in result}.values())
 
     def search_mods(
         self, query: str, page: int = 1, per_page: int = 15

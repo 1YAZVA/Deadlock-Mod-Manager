@@ -46,6 +46,7 @@ from dlmm.api.gamebanana import (
     record_to_dict,
     safe_filename,
 )
+from dlmm.api.hero_categories import read_hero_cache, save_hero_cache
 from dlmm.config import MOD_CATEGORIES, MOD_SORTS, app_data_dir
 from dlmm.core import steam
 from dlmm.core.collection import CollectionItem, parse_collection
@@ -177,6 +178,9 @@ class ModsPage(QWidget):
         self._hero_id: int | None = None
         self._heroes: list[CatalogCategory] | None = None
         self._hero_panel_open = False
+        self._hero_source = ""
+        self._hero_state = "idle"
+        self._hero_cache_path = app_data_dir() / "hero_categories.json"
         self._categories_worker: ApiWorker | None = None
         self._heroes_worker: ApiWorker | None = None
         self._category_buttons: dict[int, QPushButton] = {}
@@ -301,6 +305,21 @@ class ModsPage(QWidget):
         self._hero_toggle.clicked.connect(self._toggle_heroes)
         fl.addWidget(self._hero_toggle)
 
+        self._hero_panel = QWidget()
+        hero_panel_layout = QVBoxLayout(self._hero_panel)
+        hero_panel_layout.setContentsMargins(0, 0, 0, 0)
+        hero_panel_layout.setSpacing(6)
+        hero_status_row = QHBoxLayout()
+        self._hero_status = QLabel()
+        self._hero_status.setWordWrap(True)
+        self._hero_status.setObjectName("dim")
+        hero_status_row.addWidget(self._hero_status, 1)
+        self._hero_retry = QPushButton("Обновить список")
+        self._hero_retry.setObjectName("gold")
+        self._hero_retry.clicked.connect(self._load_heroes)
+        hero_status_row.addWidget(self._hero_retry)
+        hero_panel_layout.addLayout(hero_status_row)
+
         self._hero_scroll = QScrollArea()
         self._hero_scroll.setObjectName("heroScroll")
         self._hero_scroll.setWidgetResizable(True)
@@ -309,11 +328,12 @@ class ModsPage(QWidget):
             Qt.ScrollBarPolicy.ScrollBarAlwaysOff
         )
         self._hero_scroll.setFixedHeight(184)
-        self._hero_scroll.hide()
         self._hero_holder = QWidget()
         self._hero_flow = FlowLayout(self._hero_holder, h_spacing=8, v_spacing=8)
         self._hero_scroll.setWidget(self._hero_holder)
-        fl.addWidget(self._hero_scroll)
+        hero_panel_layout.addWidget(self._hero_scroll)
+        self._hero_panel.hide()
+        fl.addWidget(self._hero_panel)
 
         root.addWidget(filters)
 
@@ -340,6 +360,7 @@ class ModsPage(QWidget):
         # событие и пересчитываем колонки с небольшой задержкой, а не на
         # каждый кадр перетаскивания рамки.
         self._scroll.viewport().installEventFilter(self)
+        self._hero_scroll.viewport().installEventFilter(self)
         # Бесконечная лента: догружаем следующую страницу, когда прокрутка
         # подходит к концу (или контент ещё не заполнил вьюпорт).
         bar = self._scroll.verticalScrollBar()
@@ -519,14 +540,12 @@ class ModsPage(QWidget):
                 if count
                 else ""
             )
-            chosen = f"  ·  {self._hero_name()}" if self._hero_id else ""
+            chosen = f"  ·  {self._hero_name().replace('&', '&&')}" if self._hero_id else ""
             label = "Скрыть список героев" if self._hero_panel_open else "Выбрать героя"
             self._hero_toggle.setText(f"{label}  {arrow}{suffix}{chosen}")
             self._hero_toggle.setChecked(self._hero_panel_open)
         if self._hero_scroll is not None:
-            self._hero_scroll.setVisible(
-                self._hero_panel_open and not self._audio_mode
-            )
+            self._hero_panel.setVisible(self._hero_panel_open and not self._audio_mode)
         active = bool(
             self._category_id
             or self._hero_id
@@ -577,15 +596,25 @@ class ModsPage(QWidget):
 
     def _toggle_heroes(self) -> None:
         self._hero_panel_open = not self._hero_panel_open
-        if self._hero_panel_open and self._heroes is None:
+        if self._hero_panel_open and (self._heroes is None or self._hero_state == "error"):
             self._load_heroes()
-        if self._hero_scroll is not None:
-            self._hero_scroll.setVisible(self._hero_panel_open)
         self._sync_filter_buttons()
+        if self._hero_panel_open:
+            self._resize_hero_holder()
 
     def _load_heroes(self) -> None:
-        if self._heroes_worker is not None or not _SKINS_ID:
+        if self._heroes_worker is not None or not _SKINS_ID or self._closing:
             return
+        if self._heroes is None:
+            # Ни при медленном интернете, ни при недоступности GameBanana
+            # пользователь не видит пустую панель: категории уже доступны.
+            self._heroes, self._hero_source = read_hero_cache(self._hero_cache_path)
+            self._populate_heroes()
+        self._hero_state = "loading"
+        self._hero_status.setText(f"Обновляем список GameBanana… Пока — {self._hero_source}.")
+        self._hero_status.setToolTip("")
+        self._hero_retry.setEnabled(False)
+        self._hero_retry.setText("Загрузка…")
         worker = ApiWorker(self._client.get_subcategories, _SKINS_ID, parent=self)
         self._heroes_worker = worker
         worker.ok.connect(self._on_heroes)
@@ -594,18 +623,41 @@ class ModsPage(QWidget):
         worker.start()
 
     def _on_heroes(self, heroes: list) -> None:
-        self._heroes = [h for h in heroes if isinstance(h, CatalogCategory)]
+        if self._closing:
+            return
+        valid = {h.cat_id: h for h in (heroes if isinstance(heroes, (list, tuple)) else ())
+                 if isinstance(h, CatalogCategory) and h.cat_id > 0 and h.name.strip()}
+        if not valid:
+            self._on_heroes_error("GameBanana вернул пустой или неполный ответ.")
+            return
+        self._heroes = list(valid.values())
+        self._hero_state = "ready"
+        self._hero_source = "последний полученный список"
+        save_hero_cache(self._hero_cache_path, self._heroes)
+        self._hero_status.setText("Список обновлён с GameBanana.")
+        self._hero_status.setToolTip("")
         self._populate_heroes()
 
-    def _on_heroes_error(self, _message: str) -> None:
-        # Панель остаётся открытой, но без героев — каталог при этом работает.
-        self._heroes = []
-        self._populate_heroes()
+    def _on_heroes_error(self, message: str) -> None:
+        if self._closing:
+            return
+        if self._heroes is None:
+            self._heroes, self._hero_source = read_hero_cache(self._hero_cache_path)
+            self._populate_heroes()
+        self._hero_state = "error"
+        self._hero_status.setText(
+            f"GameBanana недоступна. Показан {self._hero_source}; "
+            "сами моды по-прежнему требуют соединения."
+        )
+        self._hero_status.setToolTip(message)
+        logger.warning("Не удалось обновить категории героев: %s", message)
 
     def _on_heroes_finished(self) -> None:
         if self._heroes_worker is not None:
             self._heroes_worker.deleteLater()
             self._heroes_worker = None
+        self._hero_retry.setText("Повторить" if self._hero_state == "error" else "Обновить список")
+        self._hero_retry.setEnabled(not self._closing)
 
     def _populate_heroes(self) -> None:
         flow = self._hero_flow
@@ -615,6 +667,7 @@ class ModsPage(QWidget):
             item = flow.takeAt(0)
             widget = item.widget()
             if widget is not None:
+                widget.hide()
                 widget.deleteLater()
         self._hero_buttons.clear()
 
@@ -626,14 +679,26 @@ class ModsPage(QWidget):
             key=lambda hero: (hero.name.casefold(), hero.cat_id),
         )
         for hero in heroes:
-            text = (
-                f"{hero.name}  {human_count(hero.count)}"
-                if hero.count
-                else hero.name
-            )
+            name = hero.name.replace("&", "&&")  # Qt не съедает знак в Mo & Krill
+            text = f"{name}  {human_count(hero.count)}" if hero.count else name
             self._add_hero_chip(flow, text, hero.cat_id)
-        self._hero_holder.adjustSize()
+        flow.invalidate()
+        self._resize_hero_holder()
         self._sync_filter_buttons()
+
+    def _resize_hero_holder(self) -> None:
+        if self._hero_flow is None or self._hero_scroll is None:
+            return
+        width = self._hero_scroll.viewport().width()
+        if width <= 0:
+            return
+        # QScrollArea с пользовательским FlowLayout на некоторых стилях
+        # Qt не учитывает heightForWidth. Явная минимальная высота даёт
+        # прокрутить все строки, а не только первые попавшие в viewport.
+        height = self._hero_flow.heightForWidth(width)
+        self._hero_holder.setMinimumHeight(height)
+        self._hero_flow.activate()
+        self._hero_holder.updateGeometry()
 
     def _add_hero_chip(self, flow: FlowLayout, text: str, hero_id: int) -> None:
         btn = QPushButton(text)
@@ -641,6 +706,10 @@ class ModsPage(QWidget):
         btn.setCheckable(True)
         btn.setCursor(Qt.CursorShape.PointingHandCursor)
         btn.clicked.connect(lambda _=False, h=hero_id: self._set_hero(h))
+        btn.setEnabled(
+            not ((self._loader is not None and self._loader.isRunning())
+                 or (self._search_worker is not None and self._search_worker.isRunning()))
+        )
         flow.addWidget(btn)
         self._hero_buttons[hero_id] = btn
 
@@ -1050,8 +1119,11 @@ class ModsPage(QWidget):
             self._fetch()
 
     def eventFilter(self, obj, event):  # noqa: N802 (Qt API)
-        if obj is self._scroll.viewport() and event.type() == QEvent.Type.Resize:
-            self._schedule_relayout()
+        if event.type() == QEvent.Type.Resize:
+            if obj is self._scroll.viewport():
+                self._schedule_relayout()
+            elif obj is self._hero_scroll.viewport():
+                QTimer.singleShot(0, self._resize_hero_holder)
         return super().eventFilter(obj, event)
 
     def _clear_cards(self) -> None:
