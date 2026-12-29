@@ -24,13 +24,14 @@ import os
 import re
 import shutil
 import subprocess
+import struct
 import tempfile
 import time
 import zipfile
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from dlmm.config import ADDONS_SUBPATH, installed_db_path
+from dlmm.config import ADDONS_SUBPATH, DEFAULT_PROCESS_NAME, installed_db_path
 from dlmm.core import gameinfo, steam
 
 VANILLA_BACKUP_NAME = "addons_vanilla_backup"
@@ -48,6 +49,17 @@ _PAK_MAX = 99
 
 class ModError(RuntimeError):
     """Ошибка работы с модами (путь не задан, файл занят и т.п.)."""
+
+
+@dataclass
+class RepairResult:
+    game_path: Path
+    addons_created: bool = False
+    search_path_repaired: bool = False
+    restored_vanilla: bool = False
+    renamed: list[tuple[str, str]] = field(default_factory=list)
+    warnings: list[str] = field(default_factory=list)
+    disabled: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -77,7 +89,7 @@ def _safe_name(name: str, fallback: str) -> str:
 
 
 def _strip_off(name: str) -> str:
-    return name[: -len(DISABLED_SUFFIX)] if name.endswith(DISABLED_SUFFIX) else name
+    return name[: -len(DISABLED_SUFFIX)] if name.lower().endswith(DISABLED_SUFFIX) else name
 
 
 def _is_vpk_chunk(name: str) -> bool:
@@ -92,12 +104,12 @@ def _dir_for_chunk(name: str) -> str:
 def _pak_slot(name: str) -> int | None:
     """Номер слота pakNN из имени файла (или None, если имя не по правилам)."""
     match = _PAK_SET_RE.match(_strip_off(name))
-    return int(match.group(1)) if match else None
+    return int(match.group(1)) if match and _PAK_MIN <= int(match.group(1)) <= _PAK_MAX else None
 
 
 def _renamed_for_slot(name: str, slot: int) -> str:
     """Новое имя файла набора при переносе в слот pakNN (с сохранением .off)."""
-    disabled = DISABLED_SUFFIX if name.endswith(DISABLED_SUFFIX) else ""
+    disabled = DISABLED_SUFFIX if name.lower().endswith(DISABLED_SUFFIX) else ""
     base = _strip_off(name)
     if _is_vpk_chunk(base):
         return f"pak{slot:02d}_{base[-7:-4]}.vpk{disabled}"
@@ -211,6 +223,100 @@ def _archive_tools(source: Path):
     return tools
 
 
+# Читаем только индекс ресурсов VPK (v1/v2), без извлечения содержимого.
+# 64 MiB достаточно для обычных модов; крупный/неизвестный формат не
+# объявляем повреждённым, а оставляем на ручную проверку.
+_MAX_VPK_TREE = 64 * 1024 * 1024
+
+
+class _VpkUnverified(ValueError):
+    pass
+
+
+def _vpk_resources(paths: list[Path]) -> set[str]:
+    """Проверяет границы файлов в наборе и возвращает пути ресурсов.
+
+    Не является проверкой совместимости моделей с текущей версией игры.
+    """
+    mains = [p for p in paths if not _is_vpk_chunk(p.name)]
+    if not mains:
+        raise ModError("нет основного VPK")
+    if len(mains) != 1:
+        raise ModError("несколько основных файлов одного VPK")
+    directory = mains[0]
+    chunk_sizes: dict[int, int] = {}
+    for chunk in paths:
+        if _is_vpk_chunk(chunk.name):
+            n = int(_strip_off(chunk.name)[-7:-4])
+            if n in chunk_sizes:
+                raise ModError("дублированная часть VPK")
+            if chunk.name.lower().endswith(DISABLED_SUFFIX) != directory.name.lower().endswith(DISABLED_SUFFIX):
+                raise ModError("части VPK включены не все")
+            chunk_sizes[n] = chunk.stat().st_size
+    with directory.open("rb") as fh:
+        header = fh.read(12)
+        if len(header) != 12:
+            raise ModError("слишком короткий заголовок VPK")
+        signature, version, tree_size = struct.unpack("<III", header)
+        if signature != 0x55AA1234:
+            raise ModError("неверная сигнатура VPK")
+        if version not in (1, 2):
+            raise _VpkUnverified(f"неподдерживаемая версия VPK {version}")
+        if tree_size > _MAX_VPK_TREE:
+            raise _VpkUnverified("слишком большой индекс VPK")
+        file_size = directory.stat().st_size
+        if version == 2:
+            extra = fh.read(16)
+            if len(extra) != 16:
+                raise ModError("неполный заголовок VPK")
+            embedded_size, *others = struct.unpack("<IIII", extra)
+            if 28 + tree_size + embedded_size + sum(others) > file_size:
+                raise ModError("VPK обрезан")
+        else:
+            embedded_size = file_size - 12 - tree_size
+            if embedded_size < 0:
+                raise ModError("VPK обрезан")
+        tree = fh.read(tree_size)
+        if len(tree) != tree_size:
+            raise ModError("неполный индекс VPK")
+    pos = 0
+
+    def cstring() -> bytes:
+        nonlocal pos
+        end = tree.find(b"\x00", pos)
+        if end < 0:
+            raise ModError("повреждён индекс VPK")
+        value = tree[pos:end]
+        pos = end + 1
+        return value
+
+    resources: set[str] = set()
+    while ext := cstring():
+        while folder := cstring():
+            while name := cstring():
+                if pos + 18 > len(tree):
+                    raise ModError("повреждён индекс VPK")
+                _, preload, archive, offset, length, terminator = struct.unpack_from(
+                    "<IHHIIH", tree, pos
+                )
+                pos += 18 + preload
+                if terminator != 0xFFFF or pos > len(tree):
+                    raise ModError("повреждён индекс VPK")
+                if length:
+                    if archive == 0x7FFF:
+                        available = embedded_size
+                    else:
+                        available = chunk_sizes.get(archive)
+                        if available is None:
+                            raise ModError(f"не хватает части _{archive:03d}.vpk")
+                    if offset + length > available:
+                        raise ModError("данные ресурса VPK обрезаны")
+                # Только для диагностики совпадающих игровых ресурсов.
+                resource = (b"" if folder == b" " else folder + b"/") + name + b"." + ext
+                resources.add(resource.decode("utf-8", errors="replace").replace("\\", "/").lower())
+    return resources
+
+
 class ModManager:
     """Все операции с .vpk-модами игры."""
 
@@ -220,29 +326,57 @@ class ModManager:
     # ------------------------------------------------------------------ пути
     @property
     def game_path(self) -> Path | None:
-        if not self._settings.game_path:
-            return None
-        # «Обзор…» мог указать addons или game/citadel — приводим к корню.
-        return steam.normalize_game_dir(self._settings.game_path) or Path(
-            self._settings.game_path
-        )
+        # Безопасное чтение: не возвращаем ошибочную папку как корень игры.
+        return steam.normalize_game_dir(self._settings.game_path)
 
     @property
     def addons_dir(self) -> Path | None:
         game = self.game_path
         return game / ADDONS_SUBPATH if game else None
 
-    def ensure_addons_dir(self) -> Path:
-        addons = self.addons_dir
-        if addons is None:
-            raise ModError("Путь к игре не задан (см. страницу «Настройки»)")
-        if not self.game_path.exists():
-            raise ModError(f"Каталог игры не найден: {self.game_path}")
-        if not addons.exists():
+    def _assert_game_closed(self) -> None:
+        process_name = getattr(self._settings, "game_process_name", DEFAULT_PROCESS_NAME)
+        if steam.is_game_running(process_name):
+            raise ModError("Сначала закройте Deadlock: менять файлы модов во время игры нельзя.")
+
+    def _resolve_game_path(self) -> Path:
+        game = self.game_path or steam.find_game_dir()
+        game = steam.normalize_game_dir(game)
+        if game is None:
+            raise ModError(
+                "Deadlock не найден. Укажите папку установки в настройках (steamapps/common/Deadlock)."
+            )
+        if self._settings.game_path != str(game):
+            self._settings.game_path = str(game)
+            self._settings.save()
+        return game
+
+    def prepare_game_folder(self) -> Path:
+        """Находит игру, нормализует путь, создаёт только game/citadel/addons.
+
+        Возвращает корень игры. Не меняет gameinfo.gi и не возвращает моды
+        без явного действия. Если папка отсутствует после временного запуска
+        без модов, оставляет её изолированной до восстановления.
+        """
+        game = self._resolve_game_path()
+        addons = game / ADDONS_SUBPATH
+        backup = addons.parent / VANILLA_BACKUP_NAME
+        if not addons.is_dir() and not backup.exists():
+            self._assert_game_closed()
             try:
-                addons.mkdir(parents=True, exist_ok=True)
+                addons.mkdir(exist_ok=True)
             except OSError as exc:
-                raise ModError(f"Не удалось создать {addons}: {exc}") from exc
+                raise ModError(f"Не удалось создать папку модов {addons}: {exc}") from exc
+        return game
+
+    def ensure_addons_dir(self) -> Path:
+        self._assert_game_closed()
+        game = self.prepare_game_folder()
+        addons = game / ADDONS_SUBPATH
+        if self.is_vanilla_active():
+            raise ModError("Моды временно убраны. Сначала верните их после запуска без модов.")
+        if not addons.is_dir():
+            raise ModError(f"Папка модов недоступна: {addons}")
         return addons
 
     # ------------------------------------------------------- gameinfo.gi
@@ -264,10 +398,82 @@ class ModManager:
         загружаться без ошибок. Вызываем перед запуском игры и после
         установки мода.
         """
+        self._assert_game_closed()
+        self.prepare_game_folder()
         try:
             return gameinfo.ensure_addons_path(self.game_path)
         except gameinfo.GameInfoError as exc:
             raise ModError(str(exc)) from exc
+
+    def repair_mod_setup(self) -> RepairResult:
+        """Восстанавливает папку и подключение модов, диагностирует VPK.
+
+        Не правит сами модели/камеру, не перезаписывает оригиналы игры старой
+        копией и не удаляет моды. Подтверждённо неполные активные наборы
+        отключаются целиком; при конфликте имён оба файла остаются на месте.
+        """
+        self._assert_game_closed()
+        game = self._resolve_game_path()
+        addons = game / ADDONS_SUBPATH
+        result = RepairResult(game, addons_created=not addons.exists()
+                              and not self.is_vanilla_active())
+        self.prepare_game_folder()
+        result.search_path_repaired = self.ensure_mods_search_path()
+        result.restored_vanilla = self.restore_after_vanilla()
+        addons = self.ensure_addons_dir()
+        db = self._load_db()
+        resources: dict[str, str] = {}
+        conflict_pairs: set[tuple[str, str]] = set()
+        for paths in self._scan_sets(addons):
+            base = self._set_base(paths)
+            name = (db.get(base) or {}).get("mod_name") or base
+            active = any(not p.name.lower().endswith(DISABLED_SUFFIX) for p in paths)
+            try:
+                entries = _vpk_resources(paths)
+            except _VpkUnverified as exc:
+                result.warnings.append(f"{name}: {exc}; не изменён.")
+                continue
+            except OSError as exc:
+                result.warnings.append(f"{name}: не удалось прочитать VPK ({exc}); не изменён.")
+                continue
+            except ModError as exc:
+                if active:
+                    try:
+                        self.set_enabled(base, False)
+                        result.disabled.append(name)
+                        result.warnings.append(f"{name}: {exc}; отключён, файлы сохранены.")
+                    except ModError as toggle_exc:
+                        result.warnings.append(f"{name}: {exc}; отключить не удалось ({toggle_exc}).")
+                else:
+                    result.warnings.append(f"{name}: {exc}; уже отключён.")
+                continue
+            if _pak_slot(base) is None:
+                try:
+                    slot = self._choose_slot(addons, None, None)
+                    self._move_files([
+                        (path, addons / _renamed_for_slot(path.name, slot))
+                        for path in paths
+                    ])
+                    new_base = f"pak{slot:02d}_dir.vpk"
+                    if base in db:
+                        db[new_base] = db.pop(base)
+                        self._save_db(db)
+                    result.renamed.append((base, new_base))
+                except ModError as exc:
+                    result.warnings.append(f"{name}: не удалось перенести в правильный слот ({exc}).")
+                    continue
+            if active:
+                for resource in entries:
+                    other = resources.setdefault(resource, name)
+                    if other != name:
+                        pair = tuple(sorted((other, name)))
+                        if pair not in conflict_pairs:
+                            conflict_pairs.add(pair)
+                            result.warnings.append(
+                                f"Возможный конфликт ресурсов «{other}» и «{name}»: {resource}. "
+                                "Для проверки камеры попробуйте отключить один из них."
+                            )
+        return result
 
     # --------------------------------------------------------- база модов
     def _load_db(self) -> dict:
@@ -308,8 +514,10 @@ class ModManager:
         одиночный .vpk со своим именем.
         """
         try:
-            files = sorted(addons.glob("*.vpk")) + sorted(
-                addons.glob(f"*.vpk{DISABLED_SUFFIX}")
+            files = sorted(
+                (path for path in addons.iterdir()
+                 if path.is_file() and path.name.lower().endswith((".vpk", ".vpk.off"))),
+                key=lambda p: p.name.lower(),
             )
         except OSError:
             return []
@@ -400,25 +608,13 @@ class ModManager:
             if _pak_slot(base) is not None:
                 continue
             slot = self._choose_slot(addons, None, None)
-            for path in paths:
-                new_name = _renamed_for_slot(path.name, slot)
-                target = addons / new_name
-                if target == path:
-                    continue
-                try:
-                    if target.exists():
-                        target.unlink()
-                    path.rename(target)
-                except OSError as exc:
-                    raise ModError(
-                        f"Не удалось переименовать «{path.name}» (закройте игру): {exc}"
-                    ) from exc
+            moves = [(path, addons / _renamed_for_slot(path.name, slot)) for path in paths]
+            self._move_files(moves)
             new_base = f"pak{slot:02d}_dir.vpk"
             meta = db.pop(base, None)
             if meta:
                 db[new_base] = meta
             renamed.append((base, new_base))
-        if renamed:
             self._save_db(db)
         return renamed
 
@@ -519,7 +715,7 @@ class ModManager:
             for path in source.parent.iterdir():
                 if not path.is_file() or path == source:
                     continue
-                if _set_key(path.name).lower() == key:
+                if path.suffix.lower() == ".vpk" and _set_key(path.name).lower() == key:
                     paths.append(path)
         except OSError:
             pass
@@ -548,42 +744,83 @@ class ModManager:
             preferred_slot if isinstance(preferred_slot, int) else None,
             meta.get("mod_id"),
         )
-        new_names = {
-            _renamed_for_slot(_safe_name(path.name, "mod.vpk"), slot): path
-            for path in paths
-        }
+        # Сохраняем выключенный статус при обновлении; неполный набор из
+        # архива не должен превратиться в активный мод.
+        existing_files = [f for f in addons.iterdir()
+                          if f.is_file() and _pak_slot(f.name) == slot]
+        disabled = bool(existing_files) and all(f.name.lower().endswith(DISABLED_SUFFIX)
+                                                for f in existing_files)
+        new_names: dict[str, Path] = {}
+        for path in paths:
+            name = _renamed_for_slot(_safe_name(path.name, "mod.vpk"), slot)
+            if disabled:
+                name += DISABLED_SUFFIX
+            if name in new_names:
+                raise ModError("В архиве несколько основных файлов или одинаковых частей VPK.")
+            new_names[name] = path
         new_base = f"pak{slot:02d}_dir.vpk"
+        if all(_is_vpk_chunk(path.name) for path in paths):
+            raise ModError("В архиве есть только части VPK; отсутствует основной файл.")
 
-        # При обновлении в слоте могло быть больше частей — убираем хвосты,
-        # иначе игра попытается собрать архив из старых и новых кусков.
+        # Если это VPK с известной сигнатурой, проверяем ссылки на части до
+        # замены старой версии. Остальные форматы оставляем диагностике.
+        main = next(path for path in paths if not _is_vpk_chunk(path.name))
         try:
-            for existing in addons.iterdir():
-                if not existing.is_file() or existing.name in new_names:
-                    continue
-                if _pak_slot(existing.name) == slot:
-                    existing.unlink()
+            with main.open("rb") as fh:
+                known = fh.read(4) == struct.pack("<I", 0x55AA1234)
+            if known:
+                _vpk_resources(paths)
+        except _VpkUnverified:
+            pass
         except OSError as exc:
-            raise ModError(f"Не удалось обновить файлы мода (закройте игру): {exc}") from exc
+            raise ModError(f"Не удалось прочитать VPK: {exc}") from exc
 
-        for new_name, source in new_names.items():
-            try:
-                shutil.copy2(source, addons / new_name)
-            except OSError as exc:
-                raise ModError(f"Не удалось скопировать мод: {exc}") from exc
+        # Сначала готовим ВСЕ новые файлы на том же диске. При ошибке копии
+        # старая версия цела; при ошибке замены возвращаем исходные файлы.
+        stage = None
+        moved: list[tuple[Path, Path]] = []
+        committed: list[Path] = []
+        keep_stage = False
+        try:
+            stage = Path(tempfile.mkdtemp(prefix=".dlmm-install-", dir=addons))
+            old = stage / "old"
+            old.mkdir()
+            for name, source in new_names.items():
+                shutil.copy2(source, stage / name)
+            for original in existing_files:
+                saved = old / original.name
+                original.rename(saved)
+                moved.append((original, saved))
+            for name in new_names:
+                dest = addons / name
+                if dest.exists():
+                    raise OSError(f"Файл назначения уже существует: {dest}")
+                (stage / name).rename(dest)
+                committed.append(dest)
+        except OSError as exc:
+            for dest in committed:
+                try:
+                    dest.unlink()
+                except OSError:
+                    keep_stage = True
+            for original, saved in reversed(moved):
+                try:
+                    if original.exists():
+                        keep_stage = True
+                    else:
+                        saved.rename(original)
+                except OSError:
+                    keep_stage = True
+            extra = f" Резерв исходных файлов: {stage}" if keep_stage else ""
+            raise ModError(f"Не удалось установить мод: {exc}.{extra}") from exc
+        finally:
+            if stage is not None and not keep_stage:
+                shutil.rmtree(stage, ignore_errors=True)
 
         db = self._load_db()
-        old_meta = db.get(source_base) or {}
-        same_mod = (
-            not old_meta
-            or (
-                meta.get("mod_id") is not None
-                and old_meta.get("mod_id") == meta.get("mod_id")
-            )
-        )
-        # Имя-источник могло принадлежать другому моду (оба архива назывались
-        # pak09_dir.vpk) — чужую запись не трогаем.
-        if source_base.lower() != new_base.lower() and same_mod:
-            db.pop(source_base, None)
+        # Архив может содержать несколько вариантов с одинаковым именем
+        # pakNN. Имя источника не является именем уже установленного файла,
+        # поэтому чужую запись источника ни при каких условиях не удаляем.
         for key in list(db):
             if _is_vpk_chunk(key) and _dir_for_chunk(key).lower() == new_base.lower():
                 db.pop(key, None)
@@ -602,9 +839,9 @@ class ModManager:
                 pass
         return InstalledMod(
             file_name=new_base,
-            path=addons / new_base,
+            path=addons / (new_base + DISABLED_SUFFIX if disabled else new_base),
             size=size,
-            enabled=True,
+            enabled=not disabled,
             mod_id=meta.get("mod_id"),
             mod_name=meta.get("mod_name", ""),
             author=meta.get("author", ""),
@@ -698,17 +935,21 @@ class ModManager:
                 )
             with tempfile.TemporaryDirectory(prefix="dlmm_zip_") as tmp_dir:
                 extracted: list[Path] = []
-                used: set[str] = set()
+                folders: dict[str, Path] = {}
+                used: set[tuple[str, str]] = set()
                 for info in infos:
-                    name = _safe_name(info.filename, f"mod_{len(extracted) + 1}.vpk")
-                    if name in used:
-                        stem, suffix = os.path.splitext(name)
-                        counter = 2
-                        while f"{stem} ({counter}){suffix}" in used:
-                            counter += 1
-                        name = f"{stem} ({counter}){suffix}"
-                    used.add(name)
-                    target = Path(tmp_dir) / name
+                    raw = info.filename.replace("\\", "/")
+                    parent = raw.rpartition("/")[0].lower()
+                    name = _safe_name(raw, f"mod_{len(extracted) + 1}.vpk")
+                    key = (parent, name.lower())
+                    if key in used:
+                        raise ModError(f"В ZIP найдено одинаковое имя VPK: {name}")
+                    used.add(key)
+                    if parent not in folders:
+                        folder = Path(tmp_dir) / str(len(folders))
+                        folder.mkdir()
+                        folders[parent] = folder
+                    target = folders[parent] / name
                     try:
                         with archive.open(info) as src, open(target, "wb") as dst:
                             shutil.copyfileobj(src, dst, length=1024 * 1024)
@@ -762,10 +1003,10 @@ class ModManager:
 
     def _group_source_sets(self, paths: list[Path]) -> list[list[Path]]:
         """Делит файлы архива на наборы: dir+части вместе, остальные отдельно."""
-        groups: dict[str, list[Path]] = {}
-        order: list[str] = []
+        groups: dict[tuple[str, str], list[Path]] = {}
+        order: list[tuple[str, str]] = []
         for path in sorted(paths, key=lambda p: p.name.lower()):
-            key = _set_key(_safe_name(path.name, "mod.vpk")).lower()
+            key = (str(path.parent).lower(), _set_key(_safe_name(path.name, "mod.vpk")).lower())
             if key not in groups:
                 groups[key] = []
                 order.append(key)
@@ -788,12 +1029,17 @@ class ModManager:
         self.ensure_addons_dir()
         groups = self._group_source_sets(paths)
         existing = self._mod_slots((meta or {}).get("mod_id"))
+        for group in groups:
+            if len([p for p in group if not _is_vpk_chunk(p.name)]) != 1:
+                raise ModError("В архиве неоднозначный набор VPK; проверьте содержимое.")
         results: list[InstalledMod] = []
         reused: set[int] = set()
         for index, group in enumerate(groups):
             item_meta = dict(meta or {})
             item_meta.setdefault("mod_name", source.stem)
-            preferred = existing[index][0] if index < len(existing) else _AUTO_SLOT
+            preferred = existing[index][0] if index < len(existing) else _pak_slot(self._set_base(group))
+            if preferred in reused:
+                preferred = None
             installed = self._install_set(group, item_meta, preferred)
             results.append(installed)
             slot = _pak_slot(installed.file_name)
@@ -806,9 +1052,9 @@ class ModManager:
         return results
 
     def delete(self, file_name: str) -> None:
-        addons = self.addons_dir
-        if addons is None:
-            raise ModError("Путь к игре не задан")
+        addons = self.ensure_addons_dir()
+        if Path(file_name).name != file_name or any(c in file_name for c in "/\\"):
+            raise ModError("Некорректное имя файла мода")
         targets = {addons / file_name, addons / f"{file_name}{DISABLED_SUFFIX}"}
         base = _strip_off(file_name)
         if base.lower().endswith("_dir.vpk"):
@@ -835,27 +1081,57 @@ class ModManager:
         Для многотомного VPK переименовываются и все части pakXX_NNN.vpk,
         иначе после отключения части остались бы «отдельными модами».
         """
-        addons = self.addons_dir
-        if addons is None:
-            raise ModError("Путь к игре не задан")
-        base = _strip_off(file_name)
-        names = [base]
-        if base.lower().endswith("_dir.vpk"):
-            prefix = base[: -len("_dir.vpk")]
-            names.extend(
-                path.name for path in addons.glob(f"{prefix}_[0-9][0-9][0-9].vpk*")
-            )
-        for name in names:
-            current = _strip_off(name)
-            active = addons / current
-            disabled = addons / f"{current}{DISABLED_SUFFIX}"
-            src, dst = (disabled, active) if enabled else (active, disabled)
-            if not src.exists() or dst.exists():
-                continue
+        addons = self.ensure_addons_dir()
+        if Path(file_name).name != file_name or any(c in file_name for c in "/\\"):
+            raise ModError("Некорректное имя файла мода")
+        key = _set_key(file_name).lower()
+        paths = next((p for p in self._scan_sets(addons)
+                      if _set_key(p[0].name).lower() == key), [])
+        if not paths:
+            raise ModError("Файлы мода не найдены — обновите список установленных модов.")
+        if enabled and all(_is_vpk_chunk(p.name) for p in paths):
+            raise ModError("У файла мода отсутствует основной VPK; установите мод заново.")
+        if enabled:
+            main = next(p for p in paths if not _is_vpk_chunk(p.name))
             try:
-                src.rename(dst)
+                with main.open("rb") as fh:
+                    known = fh.read(4) == struct.pack("<I", 0x55AA1234)
+                if known:
+                    _vpk_resources(paths)
+            except _VpkUnverified:
+                pass
             except OSError as exc:
-                raise ModError(f"Не удалось переименовать (закройте игру): {exc}") from exc
+                raise ModError(f"Не удалось прочитать VPK: {exc}") from exc
+        moves = []
+        for src in paths:
+            base = _strip_off(src.name)
+            dst = addons / (base if enabled else base + DISABLED_SUFFIX)
+            if src.name != dst.name:
+                moves.append((src, dst))
+        self._move_files(moves)
+
+    @staticmethod
+    def _move_files(moves: list[tuple[Path, Path]]) -> None:
+        """Переименовывает набор целиком, не перезаписывая файлы при конфликте."""
+        destinations = set()
+        for src, dst in moves:
+            key = str(dst).lower()
+            if key in destinations or dst.exists():
+                raise ModError(f"Конфликт имён «{dst.name}». Оба файла сохранены.")
+            destinations.add(key)
+        completed: list[tuple[Path, Path]] = []
+        try:
+            for src, dst in moves:
+                src.rename(dst)
+                completed.append((src, dst))
+        except OSError as exc:
+            for src, dst in reversed(completed):
+                try:
+                    if not src.exists():
+                        dst.rename(src)
+                except OSError:
+                    pass
+            raise ModError(f"Не удалось перенести файлы мода (закройте игру): {exc}") from exc
 
     # ------------------------------------------------------------- Vanilla
     @property
@@ -869,11 +1145,16 @@ class ModManager:
 
     def disable_for_vanilla(self) -> int:
         """Убирает моды на время Vanilla-сессии. Возвращает число перенесённых .vpk."""
-        addons = self.ensure_addons_dir()
+        self._assert_game_closed()
+        self.prepare_game_folder()
         backup = self._backup_dir
         assert backup is not None
         if backup.exists():
-            return 0  # моды уже убраны
+            if self.addons_dir and self.addons_dir.is_dir() and any(self.addons_dir.iterdir()):
+                self.restore_after_vanilla()
+            else:
+                return 0  # моды уже убраны
+        addons = self.ensure_addons_dir()
         try:
             items = list(addons.iterdir())
         except OSError as exc:
@@ -898,16 +1179,57 @@ class ModManager:
         addons = self.addons_dir
         if not backup or not backup.exists():
             return False
+        self._assert_game_closed()
         try:
             if not addons.exists():
                 backup.rename(addons)
                 return True
-            # Игра успела пересоздать addons — аккуратно сливаем содержимое.
-            for item in list(backup.iterdir()):
+            # Если addons заново создали во время игры, переносим старые
+            # наборы целиком, не смешивая dir и части двух разных модов.
+            db = self._load_db()
+            sets = self._scan_sets(backup)
+            used = self._used_slots(addons) | self._used_slots(backup)
+            occupied = {p.name.lower() for p in addons.iterdir()}
+            occupied_keys = {_set_key(p.name).lower() for p in addons.iterdir()
+                             if p.is_file() and p.name.lower().endswith((".vpk", ".vpk.off"))}
+            moves: list[tuple[Path, Path]] = []
+            seen: set[Path] = set()
+            meta_moves: list[tuple[str, str]] = []
+            for paths in sets:
+                old_base = self._set_base(paths)
+                key = _set_key(old_base).lower()
+                conflict = key in occupied_keys or any(p.name.lower() in occupied for p in paths)
+                if conflict:
+                    slot = next((i for i in range(_PAK_MIN, _PAK_MAX + 1) if i not in used), None)
+                    if slot is None:
+                        raise ModError("Нет свободного слота для возврата модов; резервная папка сохранена.")
+                    used.add(slot)
+                    new_base = f"pak{slot:02d}_dir.vpk"
+                    meta_moves.append((old_base, new_base))
+                    new_paths = [addons / _renamed_for_slot(p.name, slot) for p in paths]
+                else:
+                    new_paths = [addons / p.name for p in paths]
+                moves.extend(zip(paths, new_paths))
+                occupied.update(p.name.lower() for p in new_paths)
+                seen.update(paths)
+            for item in backup.iterdir():
+                if item in seen:
+                    continue
                 target = addons / item.name
-                if target.exists():
-                    target = self._unique_target(addons, item.name)
-                shutil.move(str(item), str(target))
+                if target.name.lower() in occupied:
+                    stem, suffix = os.path.splitext(item.name)
+                    counter = 2
+                    while f"{stem} ({counter}){suffix}".lower() in occupied:
+                        counter += 1
+                    target = addons / f"{stem} ({counter}){suffix}"
+                occupied.add(target.name.lower())
+                moves.append((item, target))
+            self._move_files(moves)
+            for old_base, new_base in meta_moves:
+                if old_base in db:
+                    db[new_base] = db.pop(old_base)
+            if meta_moves:
+                self._save_db(db)
             try:
                 backup.rmdir()
             except OSError:

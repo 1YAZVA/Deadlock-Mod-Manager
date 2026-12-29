@@ -9,6 +9,7 @@ from PyQt6.QtCore import QPointF, QRectF, Qt, QTimer
 from PyQt6.QtGui import QColor, QIcon, QPainter, QPen, QPixmap
 from PyQt6.QtWidgets import (
     QApplication,
+    QFrame,
     QHBoxLayout,
     QLabel,
     QMainWindow,
@@ -88,10 +89,12 @@ class MainWindow(QMainWindow):
         self._mods = mods
         self._tray = None
         self._force_quit = False
+        self._shutdown_started = False
         self._tray_hint_shown = False
         self._vanilla_watcher: GameSessionWatcher | None = None
         self._update_check_worker: ApiWorker | None = None
         self._update_info: UpdateInfo | None = None
+        self._manual_update_check = False
 
         self.setWindowTitle("Deadlock Mod Manager")
         self.resize(*settings.window_size)
@@ -116,7 +119,12 @@ class MainWindow(QMainWindow):
         self._mods_page.installed_changed.connect(self._installed_page.refresh)
         self._installed_page.changed.connect(self._mods_page.sync_installed_state)
         self._installed_page.import_requested.connect(self._open_collection_import)
+        self._installed_page.repair_requested.connect(self.repair_mods)
+        self._installed_page.changed.connect(self._update_status)
+        self._mods_page.installed_changed.connect(self._update_status)
         self._settings_page.saved.connect(self._on_settings_saved)
+        self._settings_page.repair_requested.connect(self.repair_mods)
+        self._settings_page.update_requested.connect(lambda: self._check_updates(manual=True))
         self._stack.addWidget(self._mods_page)
         self._stack.addWidget(self._installed_page)
         self._stack.addWidget(self._settings_page)
@@ -147,12 +155,17 @@ class MainWindow(QMainWindow):
         if resolved is not None:
             where = f"Моды: {resolved / 'game' / 'citadel' / 'addons'}"
         elif raw:
-            where = f"Моды: {raw}/game/citadel/addons"
+            where = "Путь к игре недоступен. Найдите игру в настройках."
         else:
             where = "Путь к игре не задан — откройте «Настройки»"
-        self.statusBar().showMessage(
-            f"{where} · Steam AppID 1422450 · GameBanana 20948"
-        )
+        self.statusBar().showMessage(where)
+        self._restore_btn.setVisible(self._mods.is_vanilla_active())
+        if self._mods.is_vanilla_active():
+            self._game_mode_label.setText("Моды временно отключены")
+        elif resolved is not None:
+            self._game_mode_label.setText(f"Модов активно: {self._mods.count_enabled()}")
+        else:
+            self._game_mode_label.setText("Игра ещё не найдена")
 
     def _flash_status(self, text: str, ms: int = 5000) -> None:
         """Временное сообщение, после которого возвращается путь к модам."""
@@ -165,12 +178,15 @@ class MainWindow(QMainWindow):
             self._update_status()
 
     # ------------------------------------------------------------ обновления
-    def _check_updates(self) -> None:
+    def _check_updates(self, manual: bool = False) -> None:
         """Фоновая проверка GitHub Releases (не блокирует интерфейс)."""
-        if self._force_quit or not self._settings.check_updates:
+        if self._force_quit or (not manual and not self._settings.check_updates):
             return
         if self._update_check_worker is not None and self._update_check_worker.isRunning():
             return
+        self._manual_update_check = manual
+        if manual:
+            self._flash_status("Проверяем GitHub Releases…", 8000)
         worker = ApiWorker(check_for_update, __version__, parent=self)
         self._update_check_worker = worker
         worker.ok.connect(self._on_update_checked)
@@ -182,13 +198,19 @@ class MainWindow(QMainWindow):
         if isinstance(info, UpdateInfo):
             self._update_info = info
             self._update_banner.show_update(info)
+            self._flash_status("Доступна новая версия", 8000)
+        elif self._manual_update_check:
+            self._flash_status(f"Уже установлена актуальная версия v{__version__}", 8000)
 
     def _on_update_error(self, message: str) -> None:
         # Нет сети/GitHub недоступен — это не ошибка для пользователя:
         # каталог и установка модов должны работать и без проверки обновлений.
         logger.info("Проверка обновлений: %s", message)
+        if self._manual_update_check:
+            self._flash_status("Не удалось проверить обновления. Проверьте подключение к GitHub.", 10000)
 
     def _on_update_check_finished(self) -> None:
+        self._manual_update_check = False
         if self._update_check_worker is not None:
             self._update_check_worker.deleteLater()
             self._update_check_worker = None
@@ -198,6 +220,8 @@ class MainWindow(QMainWindow):
         installer = Path(installer_path)
         if not installer.exists():
             QMessageBox.critical(self, "Обновление", "Установщик обновления не найден")
+            return
+        if not self._can_change_game_files():
             return
         self._flash_status("Установка обновления — приложение перезапустится…", 8000)
         # Сначала полностью останавливаем фоновые задачи и закрываем файлы,
@@ -242,7 +266,8 @@ class MainWindow(QMainWindow):
         title = QLabel("DEADLOCK")
         title.setObjectName("logoTitle")
         gold_glow(title, blur=24, opacity=70)
-        subtitle = QLabel("MOD MANAGER")
+        subtitle = QLabel("RU · MOD MANAGER")
+        subtitle.setStyleSheet("letter-spacing: 1.5px;")
         subtitle.setObjectName("logoSub")
         titles.addWidget(title)
         titles.addWidget(subtitle)
@@ -253,7 +278,7 @@ class MainWindow(QMainWindow):
         self._nav_buttons: list[QPushButton] = []
         for caption, index in (
             ("Каталог модов", 0),
-            ("Установленные", 1),
+            ("Мои моды", 1),
             ("Настройки", 2),
         ):
             btn = QPushButton(caption)
@@ -266,27 +291,48 @@ class MainWindow(QMainWindow):
 
         root.addStretch(1)
 
-        play_btn = QPushButton("ИГРАТЬ С МОДАМИ")
+        launch_panel = QFrame()
+        launch_panel.setObjectName("panel")
+        launch_layout = QVBoxLayout(launch_panel)
+        launch_layout.setContentsMargins(10, 12, 10, 10)
+        launch_layout.setSpacing(8)
+        launch_title = QLabel("ЗАПУСК ИГРЫ")
+        launch_title.setObjectName("accent")
+        launch_layout.addWidget(launch_title)
+        self._game_mode_label = QLabel("Проверяем папку игры…")
+        self._game_mode_label.setObjectName("dim")
+        self._game_mode_label.setWordWrap(True)
+        launch_layout.addWidget(self._game_mode_label)
+        play_btn = QPushButton("Играть с модами")
         play_btn.setObjectName("primary")
-        play_btn.setProperty("class", "navBig")
         play_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         play_btn.clicked.connect(self.play_with_mods)
-        root.addWidget(play_btn)
+        launch_layout.addWidget(play_btn)
 
-        vanilla_btn = QPushButton("VANILLA (без модов)")
+        vanilla_btn = QPushButton("Играть без модов")
         vanilla_btn.setObjectName("navBig")
         vanilla_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        vanilla_btn.setToolTip("Моды не удаляются. После закрытия игры они вернутся автоматически.")
         vanilla_btn.clicked.connect(self.play_vanilla)
-        root.addWidget(vanilla_btn)
+        launch_layout.addWidget(vanilla_btn)
+        note = QLabel("Без модов — только на эту игровую сессию. После выхода вернём их автоматически.")
+        note.setWordWrap(True)
+        note.setObjectName("dim")
+        launch_layout.addWidget(note)
+        self._restore_btn = QPushButton("Восстановить моды")
+        self._restore_btn.setToolTip("Возвращает временно убранные моды, если игра уже закрыта.")
+        self._restore_btn.clicked.connect(self.restore_mods_now)
+        self._restore_btn.hide()
+        launch_layout.addWidget(self._restore_btn)
+        repair_btn = QPushButton("Починить моды")
+        repair_btn.setObjectName("gold")
+        repair_btn.setToolTip("Проверить папку, подключение модов и файлы VPK. Не переустанавливает игру.")
+        repair_btn.clicked.connect(self.repair_mods)
+        launch_layout.addWidget(repair_btn)
+        root.addWidget(launch_panel)
 
-        restore_btn = QPushButton("Вернуть моды после Vanilla")
-        restore_btn.setToolTip(
-            "Если игра завершилась, а моды не вернулись — нажмите эту кнопку"
-        )
-        restore_btn.clicked.connect(self.restore_mods_now)
-        root.addWidget(restore_btn)
-
-        version = QLabel(f"v{__version__} · тема deadlockru.ru")
+        version = QLabel(f'<a href="https://deadlockru.ru/" style="color: {ACCENT}; text-decoration: none;">deadlockru.ru</a> · v{__version__}')
+        version.setOpenExternalLinks(True)
         version.setObjectName("dim")
         version.setAlignment(Qt.AlignmentFlag.AlignHCenter)
         root.addWidget(version)
@@ -301,30 +347,70 @@ class MainWindow(QMainWindow):
 
     # ------------------------------------------------------------- запуск
     def _ensure_game_path(self) -> bool:
-        path = self._settings.game_path
-        if path and steam.is_game_dir(path):
-            return True
-        found = steam.find_game_dir()
-        if found is not None:
-            self._settings.game_path = str(found)
-            self._settings.save()
+        old_path = self._settings.game_path
+        try:
+            self._mods.prepare_game_folder()
+        except ModError as exc:
+            QMessageBox.warning(self, "Папка Deadlock", str(exc))
+            self._switch_page(2)
+            return False
+        if self._settings.game_path != old_path:
             self._settings_page.sync_from_settings()
+        self._update_status()
+        return True
+
+    def _can_change_game_files(self) -> bool:
+        if steam.is_game_running(self._settings.game_process_name):
+            QMessageBox.information(self, "Deadlock запущена", "Закройте игру перед изменением файлов модов.")
+            return False
+        if self._vanilla_watcher is not None and self._vanilla_watcher.isRunning():
+            QMessageBox.information(self, "Запуск без модов", "Дождитесь окончания игровой сессии или ожидания запуска.")
+            return False
+        if self._mods_page.has_install_work():
+            QMessageBox.information(self, "Загрузка модов", "Дождитесь окончания загрузок и установки.")
+            return False
+        return True
+
+    def repair_mods(self) -> None:
+        """Диагностика и безопасное восстановление файлов менеджера."""
+        if not self._can_change_game_files():
+            return
+        try:
+            report = self._mods.repair_mod_setup()
+        except ModError as exc:
+            QMessageBox.warning(self, "Починить моды", str(exc))
+            self._installed_page.refresh()
             self._update_status()
-            self.tray_message("Путь найден", f"Deadlock: {found}")
-            return True
-        QMessageBox.warning(
-            self,
-            "Путь к игре",
-            "Не удалось определить путь к Deadlock.\n\n"
-            "Откройте «Настройки» и укажите папку игры вручную "
-            "(steamapps/common/Deadlock).",
-        )
-        self._switch_page(2)
-        return False
+            return
+        self._settings_page.sync_from_settings()
+        self._installed_page.refresh()
+        self._mods_page.sync_installed_state()
+        self._update_status()
+        lines = [
+            f"Папка игры: {report.game_path}",
+            "Папка модов проверена.",
+            "Подключение в gameinfo.gi: " + ("восстановлено" if report.search_path_repaired else "исправно"),
+            f"Файлов переименовано: {len(report.renamed)}",
+        ]
+        if report.restored_vanilla:
+            lines.append("Временно отключённые моды возвращены.")
+        if report.disabled:
+            lines.append("Отключены проблемные наборы: " + ", ".join(report.disabled))
+        if report.warnings:
+            lines.append(f"Предупреждений: {len(report.warnings)}. Откройте подробности ниже.")
+        lines.append("Если камера всё ещё сломана, запустите игру без модов и включайте моды по очереди: несовместимую модель нельзя автоматически исправить.")
+        dialog = QMessageBox(self)
+        dialog.setWindowTitle("Проверка модов завершена")
+        dialog.setIcon(QMessageBox.Icon.Warning if report.warnings else QMessageBox.Icon.Information)
+        dialog.setText("\n\n".join(lines))
+        if report.warnings:
+            dialog.setDetailedText("\n\n".join(report.warnings))
+        dialog.setStandardButtons(QMessageBox.StandardButton.Ok)
+        dialog.exec()
 
     def play_with_mods(self) -> None:
         """Кнопка «Играть с модами»: проверяет активные моды и запускает игру."""
-        if not self._ensure_game_path():
+        if not self._can_change_game_files() or not self._ensure_game_path():
             return
         if steam.is_game_running(self._settings.game_process_name):
             QMessageBox.information(
@@ -374,11 +460,11 @@ class MainWindow(QMainWindow):
                 "Проверьте, что Steam установлен и запущен.",
             )
             return
-        self._flash_status("Запуск Deadlock (с модами)…", 8000)
+        self._flash_status("Запуск Deadlock…", 8000)
 
     def play_vanilla(self) -> None:
         """Кнопка «Vanilla»: убирает моды, запускает игру, возвращает их после выхода."""
-        if not self._ensure_game_path():
+        if not self._can_change_game_files() or not self._ensure_game_path():
             return
         if steam.is_game_running(self._settings.game_process_name):
             QMessageBox.information(
@@ -405,12 +491,13 @@ class MainWindow(QMainWindow):
                 "Проверьте, что Steam установлен и запущен.",
             )
             return
-        if moved:
+        if self._mods.is_vanilla_active():
             self._start_vanilla_watcher()
+            self._update_status()
+            self._installed_page.refresh()
             self.tray_message(
-                "Vanilla-режим",
-                "Моды временно перенесены в addons_vanilla_backup "
-                "и вернутся после выхода из игры.",
+                "Игра без модов",
+                "Моды временно отключены и вернутся после выхода из игры.",
             )
             self._flash_status("Запуск Deadlock без модов…", 8000)
         else:
@@ -453,9 +540,12 @@ class MainWindow(QMainWindow):
                 "Игра закрыта — файлы .vpk снова в game/citadel/addons.",
             )
         self._installed_page.refresh()
+        self._update_status()
 
     def restore_mods_now(self) -> None:
         """Ручной возврат модов (на случай сбоя авто-возврата)."""
+        if not self._can_change_game_files():
+            return
         try:
             restored = self._mods.restore_after_vanilla()
         except ModError as exc:
@@ -468,11 +558,13 @@ class MainWindow(QMainWindow):
                 self, "Vanilla", "Резервная папка не найдена — моды уже на месте."
             )
         self._installed_page.refresh()
+        self._update_status()
 
     # ------------------------------------------------------------- настройки
     def _on_settings_saved(self) -> None:
         self._client.base_url = self._settings.api_base_url.rstrip("/")
         self._client.mirror = self._settings.download_mirror.strip().rstrip("/")
+        self._installed_page.refresh()
         self._update_status()
         self._flash_status("Настройки сохранены", 5000)
 
@@ -545,8 +637,12 @@ class MainWindow(QMainWindow):
 
     def shutdown_cleanup(self) -> None:
         """Безопасное завершение: остановить потоки и вернуть моды, если нужно."""
+        if self._shutdown_started:
+            return
+        self._shutdown_started = True
         self._force_quit = True
-        if self._vanilla_watcher is not None and self._vanilla_watcher.isRunning():
+        vanilla_waiting = self._vanilla_watcher is not None and self._vanilla_watcher.isRunning()
+        if vanilla_waiting:
             self._vanilla_watcher.stop()
             self._vanilla_watcher.wait(3000)
         update_worker = self._update_check_worker
@@ -564,7 +660,7 @@ class MainWindow(QMainWindow):
         except Exception:  # noqa: BLE001 — при выходе не роняем приложение
             pass
         try:
-            if self._mods.is_vanilla_active() and not steam.is_game_running(
+            if not vanilla_waiting and self._mods.is_vanilla_active() and not steam.is_game_running(
                 self._settings.game_process_name
             ):
                 self._mods.restore_after_vanilla()

@@ -9,6 +9,9 @@ from PyQt6.QtWidgets import (
     QCheckBox,
     QFileDialog,
     QFormLayout,
+    QFrame,
+    QScrollArea,
+    QSizePolicy,
     QHBoxLayout,
     QLabel,
     QLineEdit,
@@ -22,6 +25,7 @@ from PyQt6.QtWidgets import (
 from dlmm.api.gamebanana import GameBananaClient
 from dlmm.config import DEFAULT_PROCESS_NAME, app_data_dir
 from dlmm.core import steam
+from dlmm.core.mods import ModError
 from dlmm.core.system import (
     is_protocol_handler_registered,
     is_windows,
@@ -36,11 +40,14 @@ class SettingsPage(QWidget):
     """Форма настроек; по кнопке «Сохранить» — сигнал saved."""
 
     saved = pyqtSignal()
+    repair_requested = pyqtSignal()
+    update_requested = pyqtSignal()
 
     def __init__(self, settings, client, mods, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self._settings = settings
         self._client = client
+        self._mods = mods
         self._api_worker: ApiWorker | None = None
 
         root = QVBoxLayout(self)
@@ -50,40 +57,99 @@ class SettingsPage(QWidget):
         title = QLabel("Настройки")
         title.setObjectName("h2")
         root.addWidget(title)
+        caption = QLabel("Путь к игре, запуск и управление приложением.")
+        caption.setObjectName("dim")
+        root.addWidget(caption)
 
-        form_host = QWidget()
-        form = QFormLayout(form_host)
-        form.setContentsMargins(0, 0, 0, 0)
-        form.setSpacing(10)
-        form.setLabelAlignment(Qt.AlignmentFlag.AlignRight)
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        host = QWidget()
+        sections = QVBoxLayout(host)
+        sections.setContentsMargins(0, 0, 8, 0)
+        sections.setSpacing(12)
+        scroll.setWidget(host)
+        root.addWidget(scroll, 1)
+
+        def section(name: str, description: str) -> QFormLayout:
+            panel = QFrame()
+            panel.setObjectName("panel")
+            panel_layout = QVBoxLayout(panel)
+            panel_layout.setContentsMargins(14, 14, 14, 14)
+            header = QLabel(name)
+            header.setObjectName("h2")
+            panel_layout.addWidget(header)
+            hint = QLabel(description)
+            hint.setObjectName("dim")
+            hint.setWordWrap(True)
+            panel_layout.addWidget(hint)
+            form = QFormLayout()
+            form.setSpacing(10)
+            form.setRowWrapPolicy(QFormLayout.RowWrapPolicy.WrapLongRows)
+            form.setLabelAlignment(Qt.AlignmentFlag.AlignLeft)
+            panel_layout.addLayout(form)
+            sections.addWidget(panel)
+            return form
+
+        form = section("Deadlock и моды", "Менеджер сам ищет игру в библиотеках Steam и создаёт папку addons.")
 
         # --- путь к игре
         game_path_row = QHBoxLayout()
         self._game_path_edit = QLineEdit(settings.game_path)
+        self._game_path_edit.setMinimumWidth(80)
+        self._game_path_edit.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
         self._game_path_edit.setPlaceholderText(r"C:\Program Files (x86)\Steam\steamapps\common\Deadlock")
         browse_btn = QPushButton("Обзор…")
         browse_btn.clicked.connect(self._browse_game_path)
-        detect_btn = QPushButton("Найти автоматически")
+        detect_btn = QPushButton("Найти игру")
+        detect_btn.setToolTip("Найти автоматически во всех библиотеках Steam")
         detect_btn.clicked.connect(self._auto_detect)
         game_path_row.addWidget(self._game_path_edit, 1)
         game_path_row.addWidget(browse_btn)
         game_path_row.addWidget(detect_btn)
-        form.addRow("Путь к игре:", game_path_row)
+        form.addRow("Папка Deadlock:", game_path_row)
+        self._path_status = QLabel()
+        self._path_status.setObjectName("dim")
+        self._path_status.setWordWrap(True)
+        self._game_path_edit.textChanged.connect(self._show_path_status)
+        form.addRow(self._path_status)
+        repair_row = QHBoxLayout()
+        repair_btn = QPushButton("Починить моды")
+        repair_btn.setObjectName("gold")
+        repair_btn.clicked.connect(self._repair)
+        folder_btn = QPushButton("Открыть папку модов")
+        folder_btn.clicked.connect(self._open_mod_folder)
+        repair_row.addWidget(repair_btn)
+        repair_row.addWidget(folder_btn)
+        repair_row.addStretch(1)
+        form.addRow(repair_row)
 
         self._process_edit = QLineEdit(settings.game_process_name)
+        self._process_edit.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
         self._process_edit.setToolTip(
             "Имя процесса игры для отслеживания Vanilla-сессии (по умолчанию citadel.exe)"
         )
         form.addRow("Процесс игры:", self._process_edit)
 
         # --- GameBanana
+        form = section("Каталог модов", "Источник файлов GameBanana. Обычно менять адреса не требуется.")
         self._api_edit = QLineEdit(settings.api_base_url)
         form.addRow("GameBanana API:", self._api_edit)
         self._mirror_edit = QLineEdit(settings.download_mirror)
         self._mirror_edit.setPlaceholderText("пусто = официальный сервер gamebanana.com")
         form.addRow("Зеркало загрузок:", self._mirror_edit)
+        self._per_page_spin = QSpinBox()
+        self._per_page_spin.setRange(1, 48)
+        self._per_page_spin.setValue(settings.per_page)
+        self._per_page_spin.setToolTip("Количество модов при следующей загрузке страницы каталога.")
+        form.addRow("Модов на странице:", self._per_page_spin)
+        check_btn = QPushButton("Проверить GameBanana")
+        check_btn.clicked.connect(self._check_api)
+        form.addRow(check_btn)
 
         # --- поведение
+        form = section("Поведение приложения", "Выберите, как менеджер должен запускаться и работать в фоне.")
         self._tray_check = QCheckBox("Сворачивать в трей при закрытии окна")
         self._tray_check.setChecked(settings.minimize_to_tray)
         self._autostart_check = QCheckBox("Автозапуск с Windows")
@@ -97,8 +163,9 @@ class SettingsPage(QWidget):
             "«Обновить» — она скачает и установит обновление сама"
         )
         self._protocol_check = QCheckBox(
-            "Открывать ссылки deadlock-mod-manager:// (кнопка «Mod installer» на GameBanana)"
+            "Установка в один клик с GameBanana"
         )
+        self._protocol_check.setToolTip("Открывать ссылки deadlock-mod-manager:// из GameBanana в этом менеджере.")
         self._protocol_initial = is_protocol_handler_registered()
         self._protocol_check.setChecked(self._protocol_initial)
         if not is_windows():
@@ -120,22 +187,27 @@ class SettingsPage(QWidget):
             "Сколько секунд после запуска Vanilla ждать появления процесса игры, "
             "прежде чем вернуть моды"
         )
-        form.addRow("Ожидание запуска игры:", self._timeout_spin)
+        form.addRow("Ожидать запуск без модов:", self._timeout_spin)
+        update_btn = QPushButton("Проверить обновления менеджера")
+        update_btn.clicked.connect(self.update_requested.emit)
+        form.addRow(update_btn)
 
-        root.addWidget(form_host)
+        form = section("Данные и диагностика", "Настройки и список модов сохраняются отдельно от приложения.")
+        data_btn = QPushButton("Открыть папку данных")
+        data_btn.clicked.connect(lambda: open_in_explorer(app_data_dir()))
+        form.addRow(data_btn)
+        hint = QLabel(f"Данные: {app_data_dir()} (config.json, installed.json, dlmm.log)")
+        hint.setObjectName("dim")
+        hint.setWordWrap(True)
+        form.addRow(hint)
+        sections.addStretch(1)
 
         # --- кнопки
         buttons = QHBoxLayout()
         save_btn = QPushButton("Сохранить настройки")
         save_btn.setObjectName("primary")
         save_btn.clicked.connect(self._save)
-        check_btn = QPushButton("Проверить подключение к API")
-        check_btn.clicked.connect(self._check_api)
-        data_btn = QPushButton("Открыть папку данных")
-        data_btn.clicked.connect(lambda: open_in_explorer(app_data_dir()))
         buttons.addWidget(save_btn)
-        buttons.addWidget(check_btn)
-        buttons.addWidget(data_btn)
         buttons.addStretch(1)
         root.addLayout(buttons)
 
@@ -144,16 +216,41 @@ class SettingsPage(QWidget):
         self._status.setWordWrap(True)
         root.addWidget(self._status)
 
-        hint = QLabel(
-            f"Данные приложения: {app_data_dir()} "
-            f"(config.json, installed.json, лог dlmm.log)"
-        )
-        hint.setObjectName("dim")
-        hint.setWordWrap(True)
-        root.addWidget(hint)
-        root.addStretch(1)
         # Длинный путь не должен выглядеть обрезанным слева при старте.
         self._game_path_edit.setCursorPosition(0)
+        self._show_path_status()
+
+    def _show_path_status(self, *_args) -> None:
+        selected = steam.normalize_game_dir(self._game_path_edit.text().strip())
+        if selected is None:
+            self._path_status.setText("Папка игры пока не найдена. Нажмите «Найти игру» или «Обзор…».")
+        else:
+            addons = selected / "game" / "citadel" / "addons"
+            status = "найдена" if addons.is_dir() else "будет создана"
+            self._path_status.setText(f"Папка модов {status}: {addons}")
+
+    def _repair(self) -> None:
+        # Не менять сохранённую библиотеку по несохранённому полю.
+        if self._game_path_edit.text().strip() != self._settings.game_path:
+            QMessageBox.information(self, "Настройки", "Сначала сохраните выбранную папку игры.")
+            return
+        self.repair_requested.emit()
+
+    def _open_mod_folder(self) -> None:
+        if self._game_path_edit.text().strip() != self._settings.game_path:
+            QMessageBox.information(self, "Настройки", "Сначала сохраните выбранную папку игры.")
+            return
+        try:
+            self._mods.prepare_game_folder()
+        except ModError as exc:
+            QMessageBox.warning(self, "Папка модов", str(exc))
+            return
+        folder = self._mods.addons_dir
+        if folder is None or not folder.is_dir():
+            QMessageBox.information(self, "Папка модов", "Моды временно отключены. Закройте игру и восстановите их.")
+            return
+        open_in_explorer(folder)
+        self.sync_from_settings()
 
     # -------------------------------------------------------------- helpers
     def _browse_game_path(self) -> None:
@@ -228,12 +325,17 @@ class SettingsPage(QWidget):
         self._launch_check.setChecked(s.launch_after_install)
         self._updates_check.setChecked(s.check_updates)
         self._timeout_spin.setValue(int(s.vanilla_watch_timeout))
+        self._per_page_spin.setValue(s.per_page)
+        self._show_path_status()
         self._protocol_initial = is_protocol_handler_registered()
         self._protocol_check.setChecked(self._protocol_initial)
 
     def _save(self) -> None:
         s = self._settings
         game_path = self._game_path_edit.text().strip()
+        if game_path != s.game_path and (self._mods.is_vanilla_active() or steam.is_game_running(s.game_process_name)):
+            QMessageBox.warning(self, "Папка Deadlock", "Закройте игру и восстановите временно отключённые моды, прежде чем менять папку.")
+            return
         if game_path:
             # «Обзор…» может вернуть addons или game/citadel — сохраняем корень.
             resolved = steam.normalize_game_dir(game_path)
@@ -241,15 +343,8 @@ class SettingsPage(QWidget):
                 game_path = str(resolved)
                 self._game_path_edit.setText(game_path)
             else:
-                answer = QMessageBox.question(
-                    self,
-                    "Путь к игре",
-                    "Выбранная папка не похожа на Deadlock (нет game/citadel).\n"
-                    "Сохранить путь всё равно?",
-                    QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-                )
-                if answer != QMessageBox.StandardButton.Yes:
-                    return
+                QMessageBox.warning(self, "Папка Deadlock", "Нужна настоящая папка игры с game/citadel. Укажите её вручную или найдите автоматически.")
+                return
 
         s.game_path = game_path
         s.game_process_name = self._process_edit.text().strip() or DEFAULT_PROCESS_NAME
@@ -260,6 +355,7 @@ class SettingsPage(QWidget):
         s.launch_after_install = self._launch_check.isChecked()
         s.check_updates = self._updates_check.isChecked()
         s.vanilla_watch_timeout = self._timeout_spin.value()
+        s.per_page = self._per_page_spin.value()
 
         protocol_enabled = self._protocol_check.isChecked()
         try:
@@ -274,5 +370,11 @@ class SettingsPage(QWidget):
                 self, "Реестр Windows", f"Не удалось обновить настройки системы: {exc}"
             )
         s.save()
+        if game_path:
+            try:
+                self._mods.prepare_game_folder()
+            except ModError as exc:
+                self._status.setText(f"Не удалось подготовить папку модов: {exc}")
+        self._show_path_status()
         self.saved.emit()
         QMessageBox.information(self, "Настройки", "Настройки сохранены.")

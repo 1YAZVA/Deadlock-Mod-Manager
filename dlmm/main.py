@@ -16,7 +16,8 @@ from dlmm import __app_name__, __version__
 from dlmm.api.gamebanana import GameBananaClient, parse_mmdl_url
 from dlmm.config import APP_ID, Settings, log_path
 from dlmm.core.collection import parse_collection_link
-from dlmm.core.mods import ModManager
+from dlmm.core.mods import ModManager, ModError
+from dlmm.core import steam
 from dlmm.paths import asset
 from dlmm.ui.main_window import MainWindow, _default_logo
 from dlmm.ui.theme import apply as apply_theme
@@ -146,6 +147,11 @@ def main(argv: list[str] | None = None) -> int:
     settings = Settings.load()
     client = GameBananaClient(settings.api_base_url, settings.download_mirror)
     mods = ModManager(settings)
+    try:
+        # Не создавать папку в произвольном/ошибочном пути.
+        mods.prepare_game_folder()
+    except ModError:
+        logger.info("Путь к игре пока не подготовлен", exc_info=True)
 
     window = MainWindow(settings, client, mods)
 
@@ -186,11 +192,13 @@ def main(argv: list[str] | None = None) -> int:
     # моды (падение, выключение ПК) — восстанавливаем при старте
     if mods.is_vanilla_active():
         try:
-            mods.restore_after_vanilla()
-            window.tray_message(
-                "Моды возвращены",
-                "Резервную папку addons_vanilla_backup восстановили в addons.",
-            )
+            if steam.is_game_running(settings.game_process_name):
+                window._start_vanilla_watcher()
+            else:
+                mods.restore_after_vanilla()
+                window._installed_page.refresh()
+                window._update_status()
+                window.tray_message("Моды возвращены", "Моды восстановлены после предыдущей игровой сессии.")
         except Exception:  # noqa: BLE001
             logger.warning("Не удалось вернуть моды при старте", exc_info=True)
 

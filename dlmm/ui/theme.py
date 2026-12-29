@@ -23,7 +23,7 @@ CARD_A = "#1a211e"       # верх диагонального градиент�
 CARD_HOVER = "#1d2622"   # --accent-hover  наведение
 BORDER = "#2a332f"       # --line    рамки
 TEXT = "#e8e6e0"         # --ink     основной текст
-DIM = "#8a9490"          # --muted2  вторичный текст
+DIM = "#a4afa8"          # --muted2  вторичный текст
 ACCENT = "#c8a96a"       # --accent  ЗОЛОТО — главный акцент
 ACCENT_LIGHT = "#d8bc7e" # верх градиента кнопок
 ACCENT_DARK = "#b3945a"  # низ градиента кнопок
@@ -51,6 +51,14 @@ QLabel#logoTitle { font-family: "Unbounded", "Golos Text", sans-serif;
                    letter-spacing: 1px; }
 QLabel#logoSub   { color: {DIM}; font-size: 10px; letter-spacing: 5px; }
 QLabel#h2        { font-size: 16px; font-weight: 600; color: {TEXT}; }
+QLabel#sectionTitle { font-family: "Unbounded", "Golos Text", sans-serif;
+    font-size: 17px; font-weight: 700; color: {ACCENT_PALE}; letter-spacing: 1px; }
+QLabel#installedSummary { font-size: 13px; color: {DIM}; }
+QLabel#installedName { color: {TEXT}; font-size: 15px; font-weight: 600; }
+QLabel#installedCategory { color: {ACCENT}; font-size: 12px; }
+QLabel#installedOn { color: {ACCENT_LIGHT}; font-size: 12px; font-weight: 600; }
+QLabel#installedEmpty { color: {DIM}; background: {CARD}; border: 1px solid {BORDER};
+    border-radius: 12px; padding: 18px; font-size: 14px; }
 QLabel#dim       { color: {DIM}; font-size: 12px; }
 QLabel#accent    { color: {ACCENT}; font-size: 12px; font-weight: 600; }
 QLabel#warn      { color: {WARNING}; font-size: 12px; }
@@ -68,13 +76,24 @@ QFrame#modCard, QWidget#modCard {
         stop:0 {CARD_A}, stop:1 {SIDEBAR});
     border: 1px solid {BORDER}; border-radius: 12px; }
 QFrame#modCard:hover, QWidget#modCard:hover { border-color: {ACCENT}; }
+QFrame#installedCard {
+    background: qlineargradient(x1:0, y1:0, x2:1, y2:1,
+        stop:0 {CARD_A}, stop:1 {SIDEBAR});
+    border: 1px solid {BORDER}; border-radius: 12px; }
+QFrame#installedCard[active="true"] { border-color: rgba(200, 169, 106, 0.52); }
+QFrame#installedCard:hover { border-color: {ACCENT}; }
+QPushButton#installedDelete { background: transparent; border: 1px solid {BORDER};
+    padding: 6px 9px; color: {DIM}; font-size: 12px; border-radius: 8px; }
+QPushButton#installedDelete:hover, QPushButton#installedDelete:focus {
+    color: {DANGER}; border-color: {DANGER}; }
+
 QFrame#panel, QWidget#panel {
     background: {CARD}; border: 1px solid {BORDER}; border-radius: 12px; }
 
 QPushButton { background: {CARD_HOVER}; color: {TEXT};
               border: 1px solid {BORDER}; border-radius: 10px;
               padding: 8px 14px; font-size: 13px; }
-QPushButton:hover { border-color: {ACCENT}; }
+QPushButton:hover, QPushButton:focus { border-color: {ACCENT}; }
 QPushButton:pressed { background: {BORDER}; }
 QPushButton:disabled { color: {DIM}; background: {CARD}; border-color: {BORDER}; }
 QPushButton#primary {
@@ -100,10 +119,11 @@ QPushButton#danger { background: transparent; border: 1px solid {DANGER};
                      color: {DANGER}; }
 QPushButton#danger:hover { background: rgba(208, 106, 90, 0.15); }
 QPushButton#nav { text-align: left; padding: 10px 14px; border: none;
-                  border-radius: 8px; color: {DIM}; font-size: 14px;
+                  border-radius: 8px; color: {DIM}; font-size: 14px; border-left: 3px solid transparent;
                   background: transparent; }
 QPushButton#nav:hover { color: {TEXT}; background: {CARD_HOVER}; }
-QPushButton#nav:checked { color: {ACCENT}; background: rgba(200, 169, 106, 0.14);
+QPushButton#nav:checked { color: {ACCENT_PALE}; background: rgba(200, 169, 106, 0.14);
+                          border-left: 3px solid {ACCENT};
                           font-weight: 600; }
 QPushButton#navBig { text-align: center; padding: 12px; font-size: 14px;
                      border-radius: 10px; }

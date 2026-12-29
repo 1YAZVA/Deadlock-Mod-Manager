@@ -1618,6 +1618,14 @@ class ModsPage(QWidget):
                 failed += f" и ещё {len(self._collection_failed) - 4}"
             text += f" Не удалось: {failed}."
         self._notify(text, ms=25000)
+        if (self._settings.launch_after_install and self._collection_ok
+                and not self._collection_failed and not self.has_install_work()
+                and self._mods.mods_search_path_enabled()):
+            steam.launch_game()
+
+    def has_install_work(self) -> bool:
+        """Не начинать игровую сессию/ремонт до окончания установки."""
+        return bool(self._downloads or self._profile_workers or self._collection_running)
 
     def _is_downloading(self, file_id: int) -> bool:
         """Идёт ли уже скачивание этого файла (file_id уникален)."""
@@ -1812,13 +1820,12 @@ class ModsPage(QWidget):
             "file_id": file_item.file_id,
             "installed_at": time.strftime("%Y-%m-%d %H:%M"),
         }
-        if steam.is_game_running(self._settings.game_process_name):
-            self._notify(
-                "Deadlock запущена. Мод установится, но появится в игре "
-                "после её перезапуска.",
-                ms=12000,
-            )
         try:
+            if steam.is_game_running(self._settings.game_process_name):
+                raise ModError("Закройте Deadlock перед установкой модов.")
+            self._mods.prepare_game_folder()
+            if self._mods.is_vanilla_active():
+                raise ModError("Дождитесь окончания запуска без модов или восстановите моды перед установкой.")
             installed = self._mods.install_download(path, meta)
         except ModError as exc:
             entry["failed"] = True
@@ -1879,8 +1886,9 @@ class ModsPage(QWidget):
         )
         self._mark_installed(record.mod_id)
         self.installed_changed.emit()
-        if self._settings.launch_after_install:
-            steam.launch_game()
+        if self._settings.launch_after_install and not self._collection_running and len(self._downloads) == 1 and not self._profile_workers:
+            if self._mods.mods_search_path_enabled():
+                steam.launch_game()
 
     def _notify(self, text: str, ms: int = 8000) -> None:
         """Ненавязчивое сообщение внизу каталога (не блокирует интерфейс)."""

@@ -30,11 +30,13 @@ Deadlock читает моды только если в блоке ``SearchPaths
 """
 from __future__ import annotations
 
+import hashlib
 import logging
 import os
 import re
 import shutil
 import stat
+import tempfile
 from pathlib import Path
 
 GAMEINFO_SUBPATH = Path("game") / "citadel" / "gameinfo.gi"
@@ -44,8 +46,8 @@ _ADDONS_VALUE = "citadel/addons"
 _CITADEL_VALUE = "citadel"
 _CORE_VALUE = "core"
 
-_SEARCH_RE = re.compile(r"^[ \t]*SearchPaths\b[ \t]*(.*)$", re.IGNORECASE)
-_ENTRY_RE = re.compile(r"^([ \t]*)([A-Za-z_][A-Za-z0-9_]*)([ \t]+)(\S.*?)\s*$")
+_SEARCH_RE = re.compile(r'^\ufeff?[ \t]*(?:"SearchPaths"|SearchPaths\b)[ \t]*(.*)$', re.IGNORECASE)
+_ENTRY_RE = re.compile(r'^([ \t]*)("?)([A-Za-z_][A-Za-z0-9_]*)\2([ \t]+)(\S.*?)\s*$')
 
 log = logging.getLogger(__name__)
 
@@ -62,7 +64,7 @@ def gameinfo_path(game_dir: str | Path | None) -> Path | None:
 
 
 def _normalize_value(value: str) -> str:
-    return value.strip().strip('"').replace("\\", "/").lower()
+    return value.strip().strip('"').replace("\\", "/").rstrip("/").lower()
 
 
 def _find_search_block(lines: list[str]) -> tuple[int, int] | None:
@@ -77,7 +79,7 @@ def _find_search_block(lines: list[str]) -> tuple[int, int] | None:
             open_index = None
             # Между SearchPaths и { обычно нет ничего, кроме пустых строк
             # и комментариев; дальше начинается уже содержимое блока.
-            for probe in range(index + 1, min(index + 8, len(lines))):
+            for probe in range(index + 1, len(lines)):
                 text = lines[probe].strip()
                 if not text or text.startswith("//"):
                     continue
@@ -108,7 +110,7 @@ def _parse_entries(
             continue
         match = _ENTRY_RE.match(code)
         if match:
-            entries.append((index, match.group(2), match.group(4)))
+            entries.append((index, match.group(3), match.group(5)))
     return entries
 
 
@@ -119,12 +121,10 @@ def _indent_and_separator(
     indent = "\t\t\t"
     separators: dict[str, str] = {}
     for index, key, _ in entries:
-        match = re.match(
-            r"^([ \t]*)([A-Za-z_][A-Za-z0-9_]*)([ \t]+)", lines[index]
-        )
+        match = _ENTRY_RE.match(lines[index])
         if match:
             indent = match.group(1)
-            separators.setdefault(key.lower(), match.group(3))
+            separators.setdefault(key.lower(), match.group(4))
     default = max(separators.values(), key=len) if separators else "\t\t\t\t"
     return indent, separators, default
 
@@ -139,37 +139,48 @@ def _read_gameinfo(path: Path) -> str:
         raise GameInfoError(f"Не удалось прочитать {path}: {exc}") from exc
 
 
-def _write_gameinfo(path: Path, text: str) -> None:
+def _write_gameinfo(path: Path, text: str, previous: str) -> None:
     """Атомарная запись с обходом атрибута «только чтение»."""
-    backup = path.with_name(path.name + BACKUP_SUFFIX)
+    original_mode = None
+    tmp = None
     try:
+        # Каждый новый исходный вариант сохраняется отдельно. Никогда не
+        # заменяем файл Steam старой резервной копией поверх обновления.
+        original = previous.encode("utf-8", errors="surrogateescape")
+        if path.read_bytes() != original:
+            raise OSError("Файл изменился после чтения, повторите действие")
+        backup = path.with_name(path.name + BACKUP_SUFFIX)
+        if backup.exists() and backup.read_bytes() != original:
+            digest = hashlib.sha256(original).hexdigest()[:16]
+            backup = path.with_name(path.name + BACKUP_SUFFIX + "." + digest)
         if not backup.exists():
             shutil.copy2(path, backup)
-    except OSError:
-        pass  # резервная копия не обязательна для самой правки
+        if backup.read_bytes() != original:
+            raise OSError("Не удалось создать точную резервную копию")
 
-    original_mode = None
-    try:
         original_mode = path.stat().st_mode
         if not os.access(path, os.W_OK):
             os.chmod(path, original_mode | stat.S_IWRITE)
-        tmp = path.with_name(path.name + ".dlmm-tmp")
-        try:
-            with open(tmp, "w", encoding="utf-8", errors="surrogateescape", newline="") as fh:
-                fh.write(text)
-            os.replace(tmp, path)
-        finally:
-            try:
-                if tmp.exists():
-                    tmp.unlink()
-            except OSError:
-                pass
+        with tempfile.NamedTemporaryFile(
+            mode="w", encoding="utf-8", errors="surrogateescape", newline="",
+            dir=path.parent, prefix=path.name + ".dlmm-", delete=False,
+        ) as fh:
+            tmp = Path(fh.name)
+            fh.write(text)
+        if path.read_bytes() != original:
+            raise OSError("Файл изменился во время ремонта, повторите действие")
+        os.replace(tmp, path)
     except OSError as exc:
         raise GameInfoError(
             f"Не удалось записать {path}: {exc}\n"
             "Закройте игру и снимите атрибут «только чтение» с gameinfo.gi."
         ) from exc
     finally:
+        if tmp is not None:
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
         if original_mode is not None:
             try:
                 os.chmod(path, original_mode)
@@ -195,7 +206,8 @@ def addons_path_present(game_dir: str | Path | None) -> bool | None:
         )
     entries = _parse_entries(lines, *block)
     return any(
-        _normalize_value(value) == _ADDONS_VALUE for _, _, value in entries
+        key.lower() == "game" and _normalize_value(value) == _ADDONS_VALUE
+        for _, key, value in entries
     )
 
 
@@ -228,6 +240,12 @@ def ensure_addons_path(game_dir: str | Path | None) -> bool:
     existing = {
         (key.lower(), _normalize_value(value)) for _, key, value in entries
     }
+    # Не достраиваем неизвестную структуру игры по догадке.
+    if not {("game", _CITADEL_VALUE), ("game", _CORE_VALUE)}.issubset(existing):
+        raise GameInfoError(
+            "В SearchPaths отсутствуют базовые пути citadel/core. "
+            "Проверьте целостность файлов игры в Steam; текущий файл не изменён."
+        )
     indent, separators, default_separator = _indent_and_separator(lines, entries)
     newline = "\r\n" if "\r\n" in text else "\n"
 
@@ -280,7 +298,7 @@ def ensure_addons_path(game_dir: str | Path | None) -> bool:
     for index, added in sorted(insertions, key=lambda item: item[0], reverse=True):
         lines[index:index] = added
 
-    _write_gameinfo(path, "".join(lines))
+    _write_gameinfo(path, "".join(lines), text)
     log.info(
         "gameinfo.gi: добавлены записи для addons (%s)", path
     )

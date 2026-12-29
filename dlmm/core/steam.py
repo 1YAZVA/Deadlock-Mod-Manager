@@ -17,6 +17,7 @@ from pathlib import Path
 from dlmm.config import DEFAULT_GAME_DIR_NAME, STEAM_APPID
 
 _VDF_PATH_RE = re.compile(r'"path"\s+"([^"]+)"', re.IGNORECASE)
+_VDF_LEGACY_RE = re.compile(r'^[ \t]*"\d+"[ \t]+"([^"]+)"[ \t]*$', re.MULTILINE)
 _INSTALLDIR_RE = re.compile(r'"installdir"\s+"([^"]+)"', re.IGNORECASE)
 
 
@@ -26,26 +27,40 @@ def is_windows() -> bool:
 
 def find_steam_path() -> Path | None:
     """SteamPath из реестра Windows (HKCU, затем HKLM)."""
-    if not is_windows():
-        return None
-    try:
-        import winreg  # noqa: PLC0415
-    except ImportError:
-        return None
-
-    for hive, subkey in (
-        (winreg.HKEY_CURRENT_USER, r"Software\Valve\Steam"),
-        # 32-битный Steam на 64-битной Windows живёт в WOW6432Node.
-        (winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\WOW6432Node\Valve\Steam"),
-        (winreg.HKEY_LOCAL_MACHINE, r"Software\Valve\Steam"),
-    ):
+    candidates: list[Path] = []
+    if is_windows():
         try:
-            with winreg.OpenKey(hive, subkey) as key:
-                value, _ = winreg.QueryValueEx(key, "SteamPath")
-                return Path(value.replace("/", "\\"))
-        except OSError:
-            continue
-    return None
+            import winreg  # noqa: PLC0415
+        except ImportError:
+            winreg = None
+        if winreg is not None:
+            for hive, subkey in (
+                (winreg.HKEY_CURRENT_USER, r"Software\Valve\Steam"),
+                (winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\WOW6432Node\Valve\Steam"),
+                (winreg.HKEY_LOCAL_MACHINE, r"Software\Valve\Steam"),
+            ):
+                try:
+                    with winreg.OpenKey(hive, subkey) as key:
+                        for name in ("SteamPath", "InstallPath"):
+                            try:
+                                value, _ = winreg.QueryValueEx(key, name)
+                                if isinstance(value, str) and value:
+                                    candidates.append(Path(value))
+                            except OSError:
+                                continue
+                except OSError:
+                    continue
+        for env in ("ProgramFiles(x86)", "ProgramFiles", "ProgramW6432"):
+            if os.environ.get(env):
+                candidates.append(Path(os.environ[env]) / "Steam")
+    else:
+        candidates.extend((
+            Path.home() / ".local" / "share" / "Steam",
+            Path.home() / ".steam" / "steam",
+            Path.home() / ".var" / "app" / "com.valvesoftware.Steam" / "data" / "Steam",
+            Path.home() / "Library" / "Application Support" / "Steam",
+        ))
+    return next((p for p in candidates if (p / "steamapps").is_dir()), None)
 
 
 def get_library_folders(steam_path: Path) -> list[Path]:
@@ -57,9 +72,12 @@ def get_library_folders(steam_path: Path) -> list[Path]:
     if vdf.exists():
         try:
             text = vdf.read_text(encoding="utf-8", errors="ignore")
-            for raw in _VDF_PATH_RE.findall(text):
+            raw_paths = _VDF_PATH_RE.findall(text)
+            if not raw_paths:
+                raw_paths = _VDF_LEGACY_RE.findall(text)
+            for raw in raw_paths:
                 path = Path(raw.replace("\\\\", "\\"))
-                if path not in libraries:
+                if path.is_absolute() and path not in libraries:
                     libraries.append(path)
         except OSError:
             pass
@@ -90,22 +108,28 @@ def find_game_dir(game_dir_name: str | None = None) -> Path | None:
     if steam is None:
         return None
     names = [game_dir_name] if game_dir_name else [DEFAULT_GAME_DIR_NAME, "Citadel"]
-    for lib in get_library_folders(steam):
+    libraries = get_library_folders(steam)
+    # Steam может иметь несколько библиотек: сначала ищем подтверждённую
+    # манифестом установку во ВСЕХ, чтобы не выбрать старую копию на C:.
+    for lib in libraries:
         steamapps = lib / "steamapps"
-        common = steamapps / "common"
         install_dir = _install_dir_from_manifest(steamapps)
-        if install_dir:
-            candidate = common / install_dir
+        if install_dir and not any(c in install_dir for c in "/\\:") and install_dir not in (".", ".."):
+            candidate = steamapps / "common" / install_dir
             if is_game_dir(candidate):
                 return candidate
+    for lib in libraries:
+        common = lib / "steamapps" / "common"
         for name in names:
             if not name:
                 continue
             candidate = common / name
             if is_game_dir(candidate):
                 return candidate
+    for lib in libraries:
+        common = lib / "steamapps" / "common"
         try:
-            for child in common.iterdir():
+            for child in sorted(common.iterdir()):
                 if child.is_dir() and is_game_dir(child):
                     return child
         except OSError:
@@ -122,19 +146,25 @@ def normalize_game_dir(path: str | Path | None) -> Path | None:
     """
     if not path:
         return None
-    candidate = Path(path)
-    if not candidate.is_dir():
-        return None
+    candidate = Path(path).expanduser()
     if (candidate / "game" / "citadel").is_dir():
         return candidate
-    if candidate.name.lower() == "citadel" and candidate.parent.name.lower() == "game":
+    # Разрешаем выбрать game, citadel, addons (в том числе ещё не созданную)
+    # или папку, куда временно убраны моды, но не произвольный предок.
+    if candidate.name.lower() == "game":
+        root = candidate.parent
+    elif candidate.name.lower() == "citadel" and candidate.parent.name.lower() == "game":
         root = candidate.parent.parent
-        if (root / "game" / "citadel").is_dir():
-            return root
-    if candidate.name.lower() == "addons" and candidate.parent.name.lower() == "citadel":
+    elif (
+        candidate.name.lower() in ("addons", "addons_vanilla_backup")
+        and candidate.parent.name.lower() == "citadel"
+        and candidate.parent.parent.name.lower() == "game"
+    ):
         root = candidate.parent.parent.parent
-        if (root / "game" / "citadel").is_dir():
-            return root
+    else:
+        return None
+    if (root / "game" / "citadel").is_dir():
+        return root
     return None
 
 

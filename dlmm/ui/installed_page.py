@@ -4,22 +4,26 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from PyQt6.QtCore import QSize, Qt, QTimer, QUrl, pyqtSignal
-from PyQt6.QtGui import QColor, QIcon, QPainter, QPixmap
+from PyQt6.QtCore import QEvent, QRectF, QSize, Qt, QTimer, QUrl, pyqtSignal
+from PyQt6.QtGui import QColor, QPainter, QPen, QPixmap
 from PyQt6.QtNetwork import QNetworkAccessManager, QNetworkDiskCache, QNetworkRequest
 from PyQt6.QtWidgets import (
     QApplication,
+    QAbstractButton,
     QCheckBox,
+    QComboBox,
     QDialog,
     QFileDialog,
     QHBoxLayout,
-    QHeaderView,
+    QFrame,
+    QGridLayout,
     QLabel,
+    QLineEdit,
     QMessageBox,
     QPlainTextEdit,
     QPushButton,
-    QTableWidget,
-    QTableWidgetItem,
+    QScrollArea,
+    QSizePolicy,
     QVBoxLayout,
     QWidget,
 )
@@ -35,20 +39,150 @@ from dlmm.core.collection import (
 )
 from dlmm.core.mods import InstalledMod, ModError, ModManager
 from dlmm.core.system import open_in_explorer, open_url
-from dlmm.ui.theme import DIM, OK
-from dlmm.ui.widgets import human_size
+from dlmm.ui.theme import ACCENT, ACCENT_LIGHT, BORDER, CARD_HOVER, DIM, OK, TEXT
+from dlmm.ui.widgets import FlowLayout, human_size
 from dlmm.ui.workers import ApiWorker
 
-_ROLE_MOD = Qt.ItemDataRole.UserRole
 # Категории GameBanana, которые меняют модель героя и чаще всего ломают
 # камеру после обновлений игры (Violet и далее).
 _CAMERA_CATEGORIES = {"Skins", "Model Replacement"}
+
+
+class ModSwitch(QAbstractButton):
+    """Клавиатурный переключатель: положение бегунка и подпись, не только цвет."""
+
+    def __init__(self, mod: InstalledMod, parent=None) -> None:
+        super().__init__(parent)
+        self.setCheckable(True)
+        self.setChecked(mod.enabled)
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setAccessibleName(f"Включить мод: {mod.mod_name or mod.file_name}")
+        self.setAccessibleDescription("Нажмите пробел, чтобы переключить мод")
+        self.setToolTip("Включить или отключить мод без удаления его файлов")
+        self.setFixedSize(52, 30)
+
+    def paintEvent(self, event) -> None:  # noqa: N802 (Qt API)
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        track = QRectF(3, 5, 46, 20)
+        active = self.isChecked()
+        painter.setBrush(QColor(ACCENT if active else CARD_HOVER))
+        painter.setPen(QPen(QColor(ACCENT_LIGHT if active else BORDER), 1.0))
+        painter.drawRoundedRect(track, 10, 10)
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QColor(TEXT if active else DIM))
+        painter.drawEllipse(QRectF(30 if active else 6, 8, 14, 14))
+        if self.hasFocus():
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.setPen(QPen(QColor(ACCENT_LIGHT), 1.5, Qt.PenStyle.DashLine))
+            painter.drawRoundedRect(QRectF(1, 2, 50, 26), 12, 12)
+        painter.end()
+
+
+class _Preview(QLabel):
+    """Вписывает картинку в карточку, обрезая края, а не растягивая героев."""
+
+    def __init__(self, parent=None) -> None:
+        super().__init__(parent)
+        self._source = QPixmap()
+        self.setObjectName("preview")
+        self.setFixedHeight(126)
+        self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+        self.setAlignment(Qt.AlignmentFlag.AlignCenter)
+
+    def set_source(self, pixmap: QPixmap) -> None:
+        self._source = pixmap
+        self._fit()
+
+    def _fit(self) -> None:
+        if self._source.isNull() or self.width() < 5:
+            return
+        size = QSize(self.width() - 2, self.height() - 2)
+        pixmap = self._source.scaled(size, Qt.AspectRatioMode.KeepAspectRatioByExpanding,
+                                     Qt.TransformationMode.SmoothTransformation)
+        self.setPixmap(pixmap.copy(max(0, (pixmap.width() - size.width()) // 2),
+                                   max(0, (pixmap.height() - size.height()) // 2),
+                                   size.width(), size.height()))
+
+    def resizeEvent(self, event) -> None:  # noqa: N802 (Qt API)
+        super().resizeEvent(event)
+        self._fit()
+
+
+class InstalledCard(QFrame):
+    """Один мод, в том числе составной VPK, с обложкой и своими действиями."""
+
+    toggle_requested = pyqtSignal(object, bool)
+    delete_requested = pyqtSignal(object)
+
+    def __init__(self, mod: InstalledMod, parent=None) -> None:
+        super().__init__(parent)
+        self.mod = mod
+        self.setObjectName("installedCard")
+        self.setProperty("active", mod.enabled)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(11, 11, 11, 10)
+        layout.setSpacing(7)
+        self.preview = _Preview()
+        layout.addWidget(self.preview)
+
+        self.name_label = QLabel(mod.mod_name or mod.file_name)
+        self.name_label.setTextFormat(Qt.TextFormat.PlainText)
+        self.name_label.setObjectName("installedName")
+        self.name_label.setWordWrap(True)
+        self.name_label.setFixedHeight(42)
+        self.name_label.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop)
+        files = mod.file_names or [mod.file_name]
+        detail = f"{mod.mod_name or mod.file_name}\nФайлы: {', '.join(files)}"
+        if mod.category:
+            detail += "\nКатегория: " + mod.category
+        self.name_label.setToolTip(detail)
+        self.preview.setToolTip(detail)
+        layout.addWidget(self.name_label)
+
+        self.meta_label = QLabel(f"{mod.author or 'Автор неизвестен'} · {human_size(mod.size)}")
+        self.meta_label.setTextFormat(Qt.TextFormat.PlainText)
+        self.meta_label.setObjectName("dim")
+        self.meta_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+        self.meta_label.setToolTip(self.meta_label.text())
+        layout.addWidget(self.meta_label)
+        self.category_label = QLabel((mod.category or ("Звук" if mod.model.casefold() == "sound" else "Мод"))
+                                     + (f" · файлов: {len(files)}" if len(files) > 1 else ""))
+        self.category_label.setTextFormat(Qt.TextFormat.PlainText)
+        self.category_label.setObjectName("installedCategory")
+        self.category_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+        self.category_label.setToolTip(self.category_label.text())
+        layout.addWidget(self.category_label)
+
+        actions = QHBoxLayout()
+        actions.setSpacing(6)
+        self.toggle = ModSwitch(mod)
+        self.toggle.toggled.connect(self._request_toggle)
+        self.state_label = QLabel("Активен" if mod.enabled else "Выключен")
+        self.state_label.setObjectName("installedOn" if mod.enabled else "dim")
+        actions.addWidget(self.toggle)
+        actions.addWidget(self.state_label)
+        actions.addStretch(1)
+        self.delete_btn = QPushButton("Удалить")
+        self.delete_btn.setObjectName("installedDelete")
+        self.delete_btn.setAccessibleName(f"Удалить мод: {mod.mod_name or mod.file_name}")
+        self.delete_btn.clicked.connect(lambda: self.delete_requested.emit(mod))
+        actions.addWidget(self.delete_btn)
+        layout.addLayout(actions)
+
+    def _request_toggle(self, enabled: bool) -> None:
+        # Пока диск не подтвердил изменение, запретить повторное нажатие.
+        self.toggle.setEnabled(False)
+        self.toggle_requested.emit(self.mod, enabled)
 
 
 class InstalledPage(QWidget):
     """Список .vpk в game/citadel/addons с действиями."""
 
     changed = pyqtSignal()  # моды включили/отключили/удалили
+    repair_requested = pyqtSignal()  # общий безопасный ремонт из главного окна
     import_requested = pyqtSignal(str)  # вставить сборку (пустая строка = из буфера)
 
     def __init__(
@@ -64,8 +198,14 @@ class InstalledPage(QWidget):
         self._client = client
 
         # Кэш обложек: сначала показываем заглушку, затем подгружаем превью.
-        self._icon_size = QSize(56, 34)
-        self._icon_items: dict[str, QTableWidgetItem] = {}
+        self._icon_size = QSize(360, 202)
+        self._icon_items: dict[str, _Preview] = {}
+        self._cards: list[InstalledCard] = []
+        self._pending_focus: str | None = None
+        self._layout_cols = 0
+        self._layout_timer = QTimer(self)
+        self._layout_timer.setSingleShot(True)
+        self._layout_timer.timeout.connect(self._layout_cards)
         self._pixmaps: dict[str, QPixmap] = {}
         self._placeholders: dict[str, QPixmap] = {}
         self._resolved: dict[str, str] = {}
@@ -75,7 +215,6 @@ class InstalledPage(QWidget):
         self._profile_failed: set[str] = set()
         self._profile_workers: set[ApiWorker] = set()
         self._profile_active = 0
-        self._populating = False
 
         self._nam = QNetworkAccessManager(self)
         cache = QNetworkDiskCache(self)
@@ -89,34 +228,30 @@ class InstalledPage(QWidget):
         root.setContentsMargins(20, 16, 20, 12)
         root.setSpacing(10)
 
-        head = QHBoxLayout()
-        title = QLabel("Установленные моды")
-        title.setObjectName("h2")
+        head = QVBoxLayout()
+        head.setSpacing(4)
+        title = QLabel("УСТАНОВЛЕННЫЕ МОДЫ")
+        title.setObjectName("sectionTitle")
         self._count_label = QLabel()
-        self._count_label.setObjectName("dim")
+        self._count_label.setObjectName("installedSummary")
         head.addWidget(title)
-        head.addSpacing(10)
         head.addWidget(self._count_label)
-        head.addStretch(1)
+        root.addLayout(head)
+
+        actions = FlowLayout(h_spacing=7, v_spacing=6)
         self._share_btn = QPushButton("Поделиться сборкой")
         self._share_btn.setObjectName("gold")
-        self._share_btn.setToolTip(
-            "Скопировать список установленных модов — другом сможет "
-            "вставить его в «Импорт сборки» и скачать всё сразу."
-        )
+        self._share_btn.setToolTip("Скопировать список модов для импорта другим игроком")
         self._share_btn.clicked.connect(self._share_collection)
         self._import_btn = QPushButton("Импорт сборки")
-        self._import_btn.setToolTip(
-            "Вставить сборку, присланную другим игроком, и установить "
-            "все моды по очереди."
-        )
+        self._import_btn.setToolTip("Вставить сборку и скачать все моды по очереди")
         self._import_btn.clicked.connect(lambda: self.import_requested.emit(""))
-        refresh_btn = QPushButton("Обновить")
+        refresh_btn = QPushButton("Обновить список")
         refresh_btn.clicked.connect(self.refresh)
-        head.addWidget(self._share_btn)
-        head.addWidget(self._import_btn)
-        head.addWidget(refresh_btn)
-        root.addLayout(head)
+        actions.addWidget(self._share_btn)
+        actions.addWidget(self._import_btn)
+        actions.addWidget(refresh_btn)
+        root.addLayout(actions)
 
         # Предупреждение: после обновления игры Steam заменяет gameinfo.gi,
         # и моды перестают загружаться. Показываем это прямо на странице.
@@ -128,7 +263,7 @@ class InstalledPage(QWidget):
         self._fix_label.setWordWrap(True)
         fix_btn = QPushButton("Исправить")
         fix_btn.setObjectName("gold")
-        fix_btn.clicked.connect(self._fix_search_path)
+        fix_btn.clicked.connect(self.repair_requested.emit)
         fix_layout.addWidget(self._fix_label, 1)
         fix_layout.addWidget(fix_btn)
         self._fix_bar.setVisible(False)
@@ -146,71 +281,62 @@ class InstalledPage(QWidget):
         )
         self._camera_label.setObjectName("warn")
         self._camera_label.setWordWrap(True)
-        camera_btn = QPushButton("Камера сломалась?")
-        camera_btn.setObjectName("gold")
-        camera_btn.clicked.connect(self._show_camera_help)
         camera_layout.addWidget(self._camera_label, 1)
-        camera_layout.addWidget(camera_btn)
         self._camera_bar.setVisible(False)
         root.addWidget(self._camera_bar)
 
-        toolbar = QHBoxLayout()
-        self._toggle_btn = QPushButton("Отключить")
-        self._toggle_btn.setEnabled(False)
-        self._toggle_btn.clicked.connect(self._toggle_selected)
-        self._delete_btn = QPushButton("Удалить")
-        self._delete_btn.setObjectName("danger")
-        self._delete_btn.setEnabled(False)
-        self._delete_btn.clicked.connect(self._delete_selected)
-        self._folder_btn = QPushButton("Открыть папку модов")
+        toolbar = FlowLayout(h_spacing=7, v_spacing=6)
+        self._folder_btn = QPushButton("Папка модов")
         self._folder_btn.clicked.connect(self._open_folder)
-        self._repair_btn = QPushButton("Починить названия")
+        self._repair_btn = QPushButton("Починить моды")
+        self._repair_btn.setObjectName("primary")
         self._repair_btn.setToolTip(
-            "Игра читает только pak01_dir.vpk … pak99_dir.vpk. "
-            "Кнопка переименует остальные файлы в правильные имена."
+            "Проверить папку модов, способ загрузки и имена VPK, не удаляя моды"
         )
-        self._repair_btn.clicked.connect(self._repair_names)
+        self._repair_btn.clicked.connect(self.repair_requested.emit)
         self._camera_help_btn = QPushButton("Камера сломалась?")
-        self._camera_help_btn.setToolTip(
-            "Что делать, если после обновления Deadlock камера застряла "
-            "в герое: безопасный режим, поиск виновника, Camera Fixer."
-        )
+        self._camera_help_btn.setToolTip("Отключить несовместимые моды и найти виновника")
         self._camera_help_btn.clicked.connect(self._show_camera_help)
         self._safe_btn = QPushButton("Отключить все")
         self._safe_btn.setObjectName("gold")
-        self._safe_btn.setToolTip(
-            "Безопасный режим: отключить все моды одним кликом. Если камера "
-            "перестала ломаться — включайте моды по одному и найдите виновника."
-        )
+        self._safe_btn.setToolTip("Отключить моды для чистой проверки игры, не удаляя файлы")
         self._safe_btn.clicked.connect(self._toggle_all)
-        toolbar.addWidget(self._toggle_btn)
-        toolbar.addWidget(self._delete_btn)
+        toolbar.addWidget(self._repair_btn)
         toolbar.addWidget(self._safe_btn)
         toolbar.addWidget(self._camera_help_btn)
         toolbar.addWidget(self._folder_btn)
-        toolbar.addWidget(self._repair_btn)
-        toolbar.addStretch(1)
         root.addLayout(toolbar)
 
-        self._table = QTableWidget(0, 4)
-        self._table.setHorizontalHeaderLabels(["Мод", "Автор", "Размер", "Статус"])
-        self._table.verticalHeader().setVisible(False)
-        self._table.setIconSize(self._icon_size)
-        self._table.verticalHeader().setDefaultSectionSize(54)
-        self._table.setSelectionBehavior(
-            QTableWidget.SelectionBehavior.SelectRows
-        )
-        self._table.setSelectionMode(QTableWidget.SelectionMode.SingleSelection)
-        self._table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
-        self._table.setAlternatingRowColors(False)
-        header = self._table.horizontalHeader()
-        header.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
-        header.setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
-        header.setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
-        header.setSectionResizeMode(3, QHeaderView.ResizeMode.ResizeToContents)
-        self._table.itemSelectionChanged.connect(self._update_buttons)
-        self._table.itemChanged.connect(self._on_item_changed)
-        root.addWidget(self._table, 1)
+        filters = QHBoxLayout()
+        self._search = QLineEdit()
+        self._search.setPlaceholderText("Найти по названию, автору или категории…")
+        self._search.setClearButtonEnabled(True)
+        self._search.setAccessibleName("Поиск по установленным модам")
+        self._search.textChanged.connect(self._layout_cards)
+        self._status_filter = QComboBox()
+        self._status_filter.addItems(["Все моды", "Активные", "Выключенные"])
+        self._status_filter.setAccessibleName("Фильтр по состоянию мода")
+        self._status_filter.currentIndexChanged.connect(self._layout_cards)
+        filters.addWidget(self._search, 1)
+        filters.addWidget(self._status_filter)
+        root.addLayout(filters)
+
+        self._scroll = QScrollArea()
+        self._scroll.setWidgetResizable(True)
+        self._scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self._scroll.viewport().installEventFilter(self)
+        self._card_host = QWidget()
+        self._grid = QGridLayout(self._card_host)
+        self._grid.setContentsMargins(0, 0, 2, 2)
+        self._grid.setSpacing(10)
+        self._grid.setAlignment(Qt.AlignmentFlag.AlignTop)
+        self._scroll.setWidget(self._card_host)
+        self._empty_label = QLabel()
+        self._empty_label.setObjectName("installedEmpty")
+        self._empty_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._empty_label.setWordWrap(True)
+        root.addWidget(self._empty_label)
+        root.addWidget(self._scroll, 1)
 
         self._hint_label = QLabel()
         self._hint_label.setObjectName("dim")
@@ -220,55 +346,45 @@ class InstalledPage(QWidget):
     # ------------------------------------------------------------ данные
     def refresh(self) -> None:
         mods = self._mods.list_installed()
-        self._populating = True
-        self._table.setRowCount(len(mods))
+        # Сохранить позицию прокрутки и клавиатурный фокус при переключении.
+        scroll = self._scroll.verticalScrollBar().value()
+        focus = QApplication.focusWidget()
+        focus_key = self._pending_focus or next((card.mod.file_name for card in self._cards
+                                                if focus is card.toggle), None)
+        self._pending_focus = None
+        while self._grid.count():
+            self._grid.takeAt(0)
+        for card in self._cards:
+            card.hide()
+            card.deleteLater()
+        self._cards.clear()
         self._icon_items.clear()
-        for row, mod in enumerate(mods):
-            name_item = QTableWidgetItem(mod.mod_name or mod.file_name)
-            name_item.setData(_ROLE_MOD, mod)
-            files = mod.file_names or [mod.file_name]
-            name_item.setToolTip(
-                "Файлы: " + ", ".join(files)
-                if len(files) > 1
-                else f"Файл: {mod.file_name}"
-            )
-            if mod.category:
-                name_item.setToolTip(
-                    f"{name_item.toolTip()}\nКатегория: {mod.category}"
-                )
-            self._table.setItem(row, 0, name_item)
-            self._icon_items[mod.file_name] = name_item
-            self._apply_row_icon(mod, name_item)
-            self._table.setItem(row, 1, QTableWidgetItem(mod.author or "—"))
-            self._table.setItem(row, 2, QTableWidgetItem(human_size(mod.size)))
-            status = "Включён" if mod.enabled else "Отключён"
-            if len(files) > 1:
-                status += f" · файлов: {len(files)}"
-            status_item = QTableWidgetItem(status)
-            status_item.setFlags(
-                Qt.ItemFlag.ItemIsEnabled
-                | Qt.ItemFlag.ItemIsSelectable
-                | Qt.ItemFlag.ItemIsUserCheckable
-            )
-            status_item.setCheckState(
-                Qt.CheckState.Checked if mod.enabled else Qt.CheckState.Unchecked
-            )
-            status_item.setToolTip(
-                "Галочка включает и отключает мод (файл переименовывается "
-                "в .vpk.off). Можно пользоваться и кнопкой сверху."
-            )
-            status_item.setForeground(
-                QColor(OK if mod.enabled else DIM)
-            )
-            self._table.setItem(row, 3, status_item)
-        self._populating = False
+        for mod in mods:
+            card = InstalledCard(mod, self._card_host)
+            card.toggle_requested.connect(self._schedule_toggle)
+            card.delete_requested.connect(self._delete_mod)
+            self._cards.append(card)
+            self._icon_items[mod.file_name] = card.preview
+            self._apply_row_icon(mod, card.preview)
+        count_enabled = sum(mod.enabled for mod in mods)
+        self._count_label.setText(
+            f"Всего: {len(mods)}   ·   Активно: {count_enabled}   ·   Выключено: {len(mods)-count_enabled}"
+        )
+        self._layout_cards()
+        self._scroll.verticalScrollBar().setValue(scroll)
+        if focus_key is not None:
+            for card in self._cards:
+                if card.mod.file_name == focus_key and not card.isHidden():
+                    card.toggle.setFocus()
+                    break
 
-        self._count_label.setText(f"Модов: {len(mods)}")
         any_enabled = any(mod.enabled for mod in mods)
         self._safe_btn.setText("Отключить все" if any_enabled else "Включить все")
         self._safe_btn.setEnabled(bool(mods))
+        self._safe_btn.setToolTip("Отключить все моды, сохранив файлы" if any_enabled
+                                  else "Включить все установленные моды")
         camera_risk = any(
-            mod.model.casefold() == "mod"
+            mod.enabled and mod.model.casefold() == "mod"
             and mod.category in _CAMERA_CATEGORIES
             for mod in mods
         )
@@ -280,7 +396,11 @@ class InstalledPage(QWidget):
                 "Игра не видит папку addons: в gameinfo.gi пропала строка "
                 "Game citadel/addons (так бывает после обновления Deadlock)."
             )
-        if not self._settings.game_path:
+        vanilla = getattr(self._mods, "is_vanilla_active", lambda: False)()
+        if vanilla:
+            self._hint_label.setText("Моды временно убраны для чистого запуска. Верните их через кнопку в боковом меню.")
+            self._empty_label.setText("Ваши моды сохранены.\nСейчас выбран запуск без модов.")
+        elif not self._settings.game_path:
             self._hint_label.setText(
                 "Путь к игре не задан. Откройте «Настройки» и нажмите "
                 "«Найти автоматически» или укажите папку игры вручную."
@@ -294,7 +414,7 @@ class InstalledPage(QWidget):
             self._hint_label.setText(
                 "Есть моды с именами, которые игра игнорирует. Она читает "
                 "только pak01_dir.vpk … pak99_dir.vpk — нажмите "
-                "«Починить названия»."
+                "«Починить моды»."
             )
         elif not mods:
             self._hint_label.setText(
@@ -304,27 +424,52 @@ class InstalledPage(QWidget):
         else:
             self._hint_label.setText(
                 "Файлы лежат в game/citadel/addons и называются pakNN_dir.vpk. "
-                "«Отключён» = переименован в .vpk.off и не загружается игрой. "
-                "Мод из нескольких VPK показан одной строкой."
+                "Переключатели сохраняют файлы; выключенные моды не загружаются игрой. "
+                "Составные моды показаны одной карточкой."
             )
-        self._update_buttons()
+        self._share_btn.setEnabled(bool(mods))
 
-    def _on_item_changed(self, item: QTableWidgetItem) -> None:
-        """Галочка в колонке «Статус» включает/отключает весь мод."""
-        if self._populating or item.column() != 3:
+    def eventFilter(self, obj, event):  # noqa: N802 (Qt API)
+        if hasattr(self, "_scroll") and obj is self._scroll.viewport() and event.type() == QEvent.Type.Resize:
+            self._layout_timer.start(0)
+        return super().eventFilter(obj, event)
+
+    def _layout_cards(self, *_args) -> None:
+        if not hasattr(self, "_grid"):
             return
-        name_item = self._table.item(item.row(), 0)
-        if name_item is None:
-            return
-        mod = name_item.data(_ROLE_MOD)
-        if not isinstance(mod, InstalledMod):
-            return
-        enabled = item.checkState() == Qt.CheckState.Checked
-        if enabled == mod.enabled:
-            return
-        # Перестраивать таблицу прямо из обработчика itemChanged нельзя —
-        # откладываем до возврата в цикл событий.
-        QTimer.singleShot(0, lambda m=mod, on=enabled: self._apply_row_enabled(m, on))
+        query = self._search.text().strip().casefold()
+        mode = self._status_filter.currentIndex()
+        shown = []
+        while self._grid.count():
+            self._grid.takeAt(0)
+        width = self._scroll.viewport().width() - 2
+        cols = max(1, min(5, (width + 10) // 265))
+        for card in self._cards:
+            mod = card.mod
+            haystack = " ".join([mod.mod_name, mod.file_name, mod.author, mod.category,
+                                  *(mod.file_names or [])]).casefold()
+            visible = ((not query or all(word in haystack for word in query.split()))
+                       and (mode == 0 or mod.enabled == (mode == 1)))
+            card.setVisible(visible)
+            if visible:
+                shown.append(card)
+        for col in range(max(self._layout_cols, cols)):
+            self._grid.setColumnStretch(col, 1 if col < cols else 0)
+            self._grid.setColumnMinimumWidth(col, 0)
+        self._layout_cols = cols
+        for i, card in enumerate(shown):
+            self._grid.addWidget(card, i // cols, i % cols)
+        empty_text = ("Ничего не найдено. Измените поиск или фильтр." if self._cards
+                      else "Здесь будут ваши моды.\nДобавьте моды из каталога.")
+        if not self._cards and getattr(self._mods, "is_vanilla_active", lambda: False)():
+            empty_text = "Ваши моды сохранены.\nСейчас выбран запуск без модов."
+        self._empty_label.setText(empty_text)
+        self._empty_label.setVisible(not shown)
+
+    def _schedule_toggle(self, mod: InstalledMod, enabled: bool) -> None:
+        # Не уничтожать сигналивший виджет внутри обработки нажатия.
+        self._pending_focus = mod.file_name
+        QTimer.singleShot(0, lambda: self._apply_row_enabled(mod, enabled))
 
     def _apply_row_enabled(self, mod: InstalledMod, enabled: bool) -> None:
         try:
@@ -348,8 +493,6 @@ class InstalledPage(QWidget):
             return
         errors: list[str] = []
         for mod in mods:
-            if mod.enabled == enabled:
-                continue
             try:
                 for name in mod.file_names or [mod.file_name]:
                     self._mods.set_enabled(name, enabled)
@@ -526,7 +669,7 @@ class InstalledPage(QWidget):
             "Что делать:\n"
             "1. Нажмите «Отключить все» вверху страницы и запустите игру. "
             "Если камера работает — виноват один из модов.\n"
-            "2. Включайте моды по одному галочкой в колонке «Статус» "
+            "2. Включайте моды по одному переключателями на карточках "
             "(сначала звук и HUD, потом скины/модели) и находите виновника.\n"
             "3. Обновите этот мод на GameBanana: автор мог выпустить фикс. "
             "Обычно достаточно скачать мод заново.\n"
@@ -563,20 +706,20 @@ class InstalledPage(QWidget):
         dialog.exec()
 
     # ------------------------------------------------------------ обложки
-    def _apply_row_icon(self, mod: InstalledMod, item: QTableWidgetItem) -> None:
+    def _apply_row_icon(self, mod: InstalledMod, item: _Preview) -> None:
         key = mod.file_name
         url = mod.preview_url or self._resolved.get(key, "")
         if url:
             self._resolved[key] = url
             pixmap = self._pixmaps.get(url)
             if pixmap is not None:
-                item.setIcon(QIcon(pixmap))
+                item.set_source(pixmap)
                 return
-            item.setIcon(QIcon(self._placeholder_icon(mod)))
+            item.set_source(self._placeholder_icon(mod))
             self._load_icon(url, key)
             return
 
-        item.setIcon(QIcon(self._placeholder_icon(mod)))
+        item.set_source(self._placeholder_icon(mod))
         if mod.mod_id is not None and self._client is not None:
             self._queue_profile(mod)
 
@@ -599,7 +742,7 @@ class InstalledPage(QWidget):
         painter.setPen(QColor("#c8a96a"))
         font = painter.font()
         font.setBold(True)
-        font.setPointSize(15)
+        font.setPointSize(36)
         painter.setFont(font)
         painter.drawText(
             pixmap.rect(), Qt.AlignmentFlag.AlignCenter, letter
@@ -640,10 +783,9 @@ class InstalledPage(QWidget):
             y = max(0, (scaled.height() - target.height()) // 2)
             scaled = scaled.copy(x, y, target.width(), target.height())
         self._pixmaps[url] = scaled
-        icon = QIcon(scaled)
         for name, item in self._icon_items.items():
             if self._resolved.get(name) == url:
-                item.setIcon(icon)
+                item.set_source(scaled)
 
     # --------------------------------------------------- профиль (mod_id)
     def _queue_profile(self, mod: InstalledMod) -> None:
@@ -698,7 +840,7 @@ class InstalledPage(QWidget):
         if item is not None:
             pixmap = self._pixmaps.get(url)
             if pixmap is not None:
-                item.setIcon(QIcon(pixmap))
+                item.set_source(pixmap)
             else:
                 self._load_icon(url, key)
 
@@ -724,39 +866,8 @@ class InstalledPage(QWidget):
         self._profile_workers.clear()
         self._profile_active = 0
 
-    def _selected(self) -> InstalledMod | None:
-        rows = self._table.selectionModel().selectedRows() if self._table.selectionModel() else []
-        if not rows:
-            return None
-        item = self._table.item(rows[0].row(), 0)
-        return item.data(_ROLE_MOD) if item else None
-
-    def _update_buttons(self) -> None:
-        mod = self._selected()
-        has = mod is not None
-        self._toggle_btn.setEnabled(has)
-        self._delete_btn.setEnabled(has)
-        if has:
-            self._toggle_btn.setText("Отключить" if mod.enabled else "Включить")
-
     # ------------------------------------------------------------ действия
-    def _toggle_selected(self) -> None:
-        mod = self._selected()
-        if mod is None:
-            return
-        enabled = not mod.enabled
-        try:
-            for name in mod.file_names or [mod.file_name]:
-                self._mods.set_enabled(name, enabled)
-        except ModError as exc:
-            QMessageBox.warning(self, "Не удалось переключить мод", str(exc))
-        self.refresh()
-        self.changed.emit()
-
-    def _delete_selected(self) -> None:
-        mod = self._selected()
-        if mod is None:
-            return
+    def _delete_mod(self, mod: InstalledMod) -> None:
         files = mod.file_names or [mod.file_name]
         extra = f"\nФайлов в моде: {len(files)}." if len(files) > 1 else ""
         answer = QMessageBox.question(
@@ -774,52 +885,6 @@ class InstalledPage(QWidget):
             QMessageBox.warning(self, "Не удалось удалить", str(exc))
         self.refresh()
         self.changed.emit()
-
-    def _repair_names(self) -> None:
-        """Переименовывает файлы модов в pakNN_dir.vpk, которые читает игра."""
-        try:
-            renamed = self._mods.normalize_slots()
-        except ModError as exc:
-            QMessageBox.warning(self, "Не удалось переименовать", str(exc))
-            return
-        if renamed:
-            lines = "\n".join(f"• {old} → {new}" for old, new in renamed[:12])
-            if len(renamed) > 12:
-                lines += f"\n…и ещё {len(renamed) - 12}"
-            QMessageBox.information(
-                self,
-                "Готово",
-                "Файлы переименованы в формат, который читает игра "
-                "(pakNN_dir.vpk):\n\n" + lines,
-            )
-        else:
-            QMessageBox.information(
-                self,
-                "Готово",
-                "Все моды уже названы правильно (pakNN_dir.vpk).",
-            )
-        self.refresh()
-        self.changed.emit()
-
-    def _fix_search_path(self) -> None:
-        """Дописывает citadel/addons в gameinfo.gi по кнопке."""
-        try:
-            changed = self._mods.ensure_mods_search_path()
-        except ModError as exc:
-            QMessageBox.warning(self, "gameinfo.gi", str(exc))
-            return
-        if changed:
-            QMessageBox.information(
-                self,
-                "Готово",
-                "В gameinfo.gi добавлена строка Game citadel/addons.\n"
-                "Теперь игра будет загружать моды из папки addons.",
-            )
-        else:
-            QMessageBox.information(
-                self, "Готово", "Загрузка папки addons уже включена."
-            )
-        self.refresh()
 
     def _open_folder(self) -> None:
         addons = self._mods.addons_dir

@@ -173,17 +173,17 @@ class ModsLayoutTests(unittest.TestCase):
         page._pixmaps[url] = QPixmap(4, 4)
         page.refresh()
 
-        first = page._table.item(0, 0)
-        second = page._table.item(1, 0)
+        first = page._cards[0].preview
+        second = page._cards[1].preview
         self.assertIsNotNone(first)
         self.assertIsNotNone(second)
-        self.assertFalse(first.icon().isNull())
+        self.assertFalse(first.pixmap().isNull())
         # Для мода без обложки рисуется заглушка с буквой.
-        self.assertFalse(second.icon().isNull())
+        self.assertFalse(second.pixmap().isNull())
         self.assertEqual(set(page._icon_items), {"yamato.vpk", "manual.vpk"})
         page.deleteLater()
 
-    def test_installed_page_shows_grouped_mod_as_one_row(self) -> None:
+    def test_installed_page_shows_grouped_mod_as_one_card(self) -> None:
         from pathlib import Path
         from types import SimpleNamespace
 
@@ -211,10 +211,10 @@ class ModsLayoutTests(unittest.TestCase):
 
         page = InstalledPage(SimpleNamespace(game_path=""), _GroupedMods(), None)
         page.refresh()
-        self.assertEqual(page._table.rowCount(), 1)
-        self.assertEqual(page._count_label.text(), "Модов: 1")
-        self.assertIn("файлов: 2", page._table.item(0, 3).text())
-        self.assertIn("pak06_dir.vpk", page._table.item(0, 0).toolTip())
+        self.assertEqual(len(page._cards), 1)
+        self.assertIn("Всего: 1", page._count_label.text())
+        self.assertIn("файлов: 2", page._cards[0].category_label.text())
+        self.assertIn("pak06_dir.vpk", page._cards[0].name_label.toolTip())
         page.deleteLater()
 
     def test_search_hides_and_restores_cards(self) -> None:
@@ -382,7 +382,7 @@ class ModsLayoutTests(unittest.TestCase):
         dialog.close()
         dialog.deleteLater()
 
-    def test_installed_status_checkbox_toggles_mod(self) -> None:
+    def test_installed_switch_toggles_grouped_mod(self) -> None:
         from pathlib import Path
         from types import SimpleNamespace
 
@@ -419,9 +419,9 @@ class ModsLayoutTests(unittest.TestCase):
         mods = _ToggleMods()
         page = InstalledPage(SimpleNamespace(game_path=""), mods, None)
         page.refresh()
-        item = page._table.item(0, 3)
-        self.assertEqual(item.checkState(), Qt.CheckState.Checked)
-        item.setCheckState(Qt.CheckState.Unchecked)
+        switch = page._cards[0].toggle
+        self.assertTrue(switch.isChecked())
+        switch.click()
         self._wait(30)
 
         self.assertIn(("pak03_dir.vpk", False), mods.calls)

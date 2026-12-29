@@ -35,14 +35,16 @@ class AppDataMixin(unittest.TestCase):
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory(prefix="dlmm_test_")
         self.root = Path(self._tmp.name)
-        self._old_appdata = os.environ.get("APPDATA")
-        os.environ["APPDATA"] = str(self.root / "appdata")
+        self._old_env = {key: os.environ.get(key) for key in ("APPDATA", "XDG_CONFIG_HOME")}
+        for key in self._old_env:
+            os.environ[key] = str(self.root / "appdata")
 
     def tearDown(self) -> None:
-        if self._old_appdata is None:
-            os.environ.pop("APPDATA", None)
-        else:
-            os.environ["APPDATA"] = self._old_appdata
+        for key, value in self._old_env.items():
+            if value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = value
         self._tmp.cleanup()
 
     def make_game(self) -> Settings:
@@ -528,7 +530,9 @@ class ModManagerTests(AppDataMixin):
         self.assertFalse(manager.is_vanilla_active())
         names = {p.name for p in manager.addons_dir.iterdir()}
         self.assertIn("pak01_dir.vpk", names)
-        self.assertTrue(any(name.startswith("pak01_dir (2)") for name in names))
+        self.assertIn("pak02_dir.vpk", names)
+        self.assertEqual((manager.addons_dir / "pak01_dir.vpk").read_bytes(), b"other")
+        self.assertEqual((manager.addons_dir / "pak02_dir.vpk").read_bytes(), b"x")
 
 
 class SettingsTests(AppDataMixin):
