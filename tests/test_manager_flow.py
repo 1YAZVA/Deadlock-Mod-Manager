@@ -23,6 +23,8 @@ class ManagerFlowTests(unittest.TestCase):
         from dlmm.core.mods import ModManager
         from dlmm.ui.main_window import MainWindow
         from dlmm.ui.mods_page import ModsPage
+        from dlmm.ui.dashboard_page import DashboardPage
+        from dlmm.ui.mod_updates_page import ModUpdatesPage
 
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
@@ -41,6 +43,10 @@ class ManagerFlowTests(unittest.TestCase):
             mock = patch.object(ModsPage, name)
             mock.start()
             self.addCleanup(mock.stop)
+        for page in (DashboardPage, ModUpdatesPage):
+            override = patch.object(page, "refresh")
+            override.start()
+            self.addCleanup(override.stop)
         self.window = MainWindow(self.settings, GameBananaClient(), self.mods)
         self.window.show()
         self.app.processEvents()
@@ -94,3 +100,31 @@ class ManagerFlowTests(unittest.TestCase):
         self.assertIn("Играть без модов",labels)
         self.assertIn("Починить моды",labels)
         self.assertTrue(self.window._restore_btn.isHidden())
+
+    def test_dashboard_and_all_sections_connected(self):
+        self.assertEqual(self.window._stack.currentIndex(),3)
+        self.assertEqual(self.window._stack.count(),7)
+        for signal,index in [(self.window._dashboard_page.catalog_requested,0),
+                             (self.window._dashboard_page.profiles_requested,4),
+                             (self.window._dashboard_page.updates_requested,5),
+                             (self.window._dashboard_page.diagnostics_requested,6)]:
+            signal.emit()
+            self.assertEqual(self.window._stack.currentIndex(),index)
+            self.assertTrue(self.window._nav_buttons[self.window._nav_indices.index(index)].isChecked())
+
+    def test_queue_and_update_count_feed_dashboard(self):
+        with patch.object(self.window._dashboard_page, "refresh_stats") as stats:
+            self.window._mods_page.queue_changed.emit(3)
+            self.window._mod_updates_page.stats_changed.emit(2)
+            stats.assert_called_with(3,2)
+        self.assertIn("2",self.window._mod_updates_nav.text())
+
+    def test_update_from_new_page_uses_existing_queue(self):
+        from dlmm.api.gamebanana import ModRecord
+        from dlmm.core import steam
+        record=ModRecord(123,"Test update")
+        with (patch.object(steam,"is_game_running",return_value=False),
+              patch.object(self.mods,"is_installed",return_value=True),
+              patch.object(self.window._mods_page,"_request_profile") as enqueue):
+            self.window._mod_updates_page.update_requested.emit(record,456)
+            enqueue.assert_called_once_with(record,456)

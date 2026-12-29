@@ -126,6 +126,7 @@ class ModsPage(QWidget):
     """Каталог модов Deadlock с GameBanana (Game ID 20948)."""
 
     installed_changed = pyqtSignal()
+    queue_changed = pyqtSignal(int)
 
     def __init__(self, settings, client, mods, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -853,7 +854,8 @@ class ModsPage(QWidget):
 
     def _append_records(self, records: list) -> None:
         installed_ids = {
-            mod.mod_id for mod in self._mods.list_installed() if mod.mod_id is not None
+            (str(getattr(mod, "model", "Mod")).casefold(), mod.mod_id)
+            for mod in self._mods.list_installed() if mod.mod_id is not None
         }
         favorite_ids = self._favorite_ids()
         known_ids = {card.record.mod_id for card in self._cards}
@@ -876,7 +878,7 @@ class ModsPage(QWidget):
             known_ids.add(record.mod_id)
             card = ModCard(
                 record,
-                installed=record.mod_id in installed_ids,
+                installed=self._record_key(record) in installed_ids,
                 parent=self._grid_holder,
             )
             card.set_favorite(record.mod_id in favorite_ids)
@@ -1006,8 +1008,8 @@ class ModsPage(QWidget):
     def _favorite_cards(self) -> list[ModCard]:
         """Карточки избранных модов — в том числе вне загруженных страниц."""
         installed_ids = {
-            mod.mod_id for mod in self._mods.list_installed()
-            if mod.mod_id is not None
+            (str(getattr(mod, "model", "Mod")).casefold(), mod.mod_id)
+            for mod in self._mods.list_installed() if mod.mod_id is not None
         }
         loaded = {card.record.mod_id: card for card in self._cards}
         wanted: list[ModCard] = []
@@ -1019,7 +1021,7 @@ class ModsPage(QWidget):
             if card is None:
                 card = ModCard(
                     record,
-                    installed=record.mod_id in installed_ids,
+                    installed=self._record_key(record) in installed_ids,
                     parent=self._grid_holder,
                 )
                 card.install_requested.connect(self._on_install_clicked)
@@ -1238,7 +1240,8 @@ class ModsPage(QWidget):
 
     # ------------------------------------------------------------ установка
     def _on_install_clicked(self, record: ModRecord) -> None:
-        if self._mods.is_installed(record.mod_id):
+        if self._record_key(record) in {(str(getattr(m, "model", "Mod")).casefold(), m.mod_id)
+                                        for m in self._mods.list_installed()}:
             QMessageBox.information(
                 self, "Уже установлено", f"«{record.name}» уже установлен."
             )
@@ -1284,6 +1287,7 @@ class ModsPage(QWidget):
             self._downloads_panel.enqueue(token, profile.get("name") or record.name,
                                          size=file_item.size if file_item else 0)
         self._sync_download_cards()
+        self.queue_changed.emit(len(self._downloads))
         # Не начинаем внутри обработчика клика — очередь сначала видна в UI.
         QTimer.singleShot(0, self._pump_download_queue)
         return True
@@ -1872,6 +1876,7 @@ class ModsPage(QWidget):
             elif not entry.get("failed"):
                 panel.finish(token, entry.get("install_notice") or ("Установлено" if entry.get("done") else "Скачано"))
         self._sync_download_cards()
+        self.queue_changed.emit(len(self._downloads))
         if not self._closing:
             QTimer.singleShot(0, self._pump_download_queue)
 
@@ -1911,13 +1916,17 @@ class ModsPage(QWidget):
         entry["done"] = True
 
         meta = {
-            "mod_id": record.mod_id,
+            "mod_id": record.mod_id or None,
             "model": record.model,
             "category": record.category,
             "mod_name": profile.get("name") or record.name,
             "author": profile.get("author") or record.author,
             "preview_url": profile.get("preview_url") or record.preview_url or "",
             "file_id": file_item.file_id,
+            "source_name": file_item.name,
+            "source_md5": file_item.md5,
+            "source_date_added": file_item.date_added,
+            "source_version": profile.get("version") or record.version,
             "installed_at": time.strftime("%Y-%m-%d %H:%M"),
         }
         try:
@@ -1988,7 +1997,7 @@ class ModsPage(QWidget):
             f"Установлен «{profile.get('name') or record.name}»: {names}",
             ms=12000,
         )
-        self._mark_installed(record.mod_id)
+        self._mark_installed(record.mod_id, record.model)
         self.installed_changed.emit()
 
     def _notify(self, text: str, ms: int = 8000) -> None:
@@ -2002,19 +2011,19 @@ class ModsPage(QWidget):
         if seq == self._notify_seq:
             self._notify_label.clear()
 
-    def _mark_installed(self, mod_id: int | None) -> None:
+    def _mark_installed(self, mod_id: int | None, model: str = "Mod") -> None:
         for card in list(self._cards) + list(self._fav_cards.values()):
-            if card.record.mod_id == mod_id:
+            if self._record_key(card.record) == (model.casefold(), mod_id):
                 card.set_installed(True)
 
     def sync_installed_state(self) -> None:
         """Обновляет кнопки «Установлен» после изменений на вкладке модов."""
         installed_ids = {
-            mod.mod_id for mod in self._mods.list_installed()
-            if mod.mod_id is not None
+            (str(getattr(mod, "model", "Mod")).casefold(), mod.mod_id)
+            for mod in self._mods.list_installed() if mod.mod_id is not None
         }
         for card in list(self._cards) + list(self._fav_cards.values()):
-            card.set_installed(card.record.mod_id in installed_ids)
+            card.set_installed(self._record_key(card.record) in installed_ids)
         self._sync_download_cards()
 
     # ------------------------------------------- ссылки «в 1 клик» (mmdl://)

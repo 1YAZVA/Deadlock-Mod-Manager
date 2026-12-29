@@ -564,6 +564,7 @@ class GameBananaClient:
             "name": str(data.get("_sName") or ""),
             "author": str((data.get("_aSubmitter") or {}).get("_sName") or ""),
             "description": description[:600],
+            "version": str(data.get("_sVersion") or ""),
             "obsolete": data.get("_bIsObsolete") if isinstance(data.get("_bIsObsolete"), bool) else None,
             "profile_url": str(data.get("_sProfileUrl") or ""),
             "preview_url": first_image_url(data.get("_aPreviewMedia")),

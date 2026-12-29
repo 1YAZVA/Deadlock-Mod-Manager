@@ -79,6 +79,10 @@ class InstalledMod:
     # Все наборы VPK одного мода (мод может состоять из нескольких файлов,
     # например pak03_dir.vpk + pak06_dir.vpk). Первый — основной.
     file_names: list[str] = field(default_factory=list)
+    source_name: str = ""
+    source_md5: str = ""
+    source_date_added: int = 0
+    source_version: str = ""
 
 
 def _safe_name(name: str, fallback: str) -> str:
@@ -483,7 +487,7 @@ class ModManager:
         except (OSError, ValueError):
             return {}
 
-    def _save_db(self, db: dict) -> None:
+    def _save_db(self, db: dict, *, strict: bool = False) -> None:
         """Атомарная запись installed.json (не оставляем полупустой файл)."""
         path = installed_db_path()
         tmp = path.with_name(path.name + ".tmp")
@@ -492,19 +496,21 @@ class ModManager:
                 json.dumps(db, ensure_ascii=False, indent=2), encoding="utf-8"
             )
             os.replace(tmp, path)
-        except OSError:
+        except OSError as exc:
             try:
                 if tmp.exists():
                     tmp.unlink()
             except OSError:
                 pass
+            if strict:
+                raise ModError(f"Не удалось сохранить список установленных модов: {exc}") from exc
 
-    def is_installed(self, mod_id: int | None) -> bool:
+    def is_installed(self, mod_id: int | None, model: str | None = None) -> bool:
         if mod_id is None:
             return False
-        return any(
-            (meta or {}).get("mod_id") == mod_id for meta in self._load_db().values()
-        )
+        # Действительно существующие VPK, а не только запись старой БД.
+        return any(mod.mod_id == mod_id and (model is None or mod.model.casefold() == model.casefold())
+                   for mod in self.list_installed())
 
     # ----------------------------------------------------------- операции
     def _scan_sets(self, addons: Path) -> list[list[Path]]:
@@ -549,7 +555,7 @@ class ModManager:
         return used
 
     def _choose_slot(
-        self, addons: Path, preferred: int | None, mod_id: int | None
+        self, addons: Path, preferred: int | None, mod_id: int | None, model: str = "Mod"
     ) -> int:
         """Свободный слот pakNN (1…99).
 
@@ -563,7 +569,7 @@ class ModManager:
                 return preferred
             if mod_id is not None:
                 owner = self._load_db().get(f"pak{preferred:02d}_dir.vpk") or {}
-                if owner.get("mod_id") == mod_id:
+                if owner.get("mod_id") == mod_id and str(owner.get("model") or "Mod").casefold() == model.casefold():
                     return preferred
         for slot in range(_PAK_MIN, _PAK_MAX + 1):
             if slot not in used:
@@ -573,7 +579,7 @@ class ModManager:
             "Удалите ненужные моды на странице «Установленные»."
         )
 
-    def _mod_slots(self, mod_id: int | None) -> list[tuple[int, str]]:
+    def _mod_slots(self, mod_id: int | None, model: str = "Mod") -> list[tuple[int, str]]:
         """Занятые слоты конкретного мода: [(slot, base), …].
 
         Нужно при обновлении: новый архив может называть VPK иначе, но мод
@@ -581,12 +587,13 @@ class ModManager:
         """
         if mod_id is None:
             return []
-        result: list[tuple[int, str]] = []
+        result: dict[int, str] = {}
         for base, meta in self._load_db().items():
             slot = _pak_slot(base)
-            if slot is not None and meta.get("mod_id") == mod_id:
-                result.append((slot, _strip_off(base)))
-        return sorted(result)
+            if (slot is not None and meta.get("mod_id") == mod_id
+                    and str(meta.get("model") or "Mod").casefold() == model.casefold()):
+                result[slot] = f"pak{slot:02d}_dir.vpk"
+        return sorted(result.items())
 
     def has_noncanonical_slots(self) -> bool:
         """Есть ли моды с именами, которые игра игнорирует (не pakNN_dir.vpk)."""
@@ -656,7 +663,7 @@ class ModManager:
         order: list[tuple] = []
         for info in infos:
             mod_id = info["meta"].get("mod_id")
-            key = ("mod", mod_id) if mod_id is not None else (
+            key = ("mod", str(info["meta"].get("model") or "Mod").casefold(), mod_id) if isinstance(mod_id, int) and mod_id > 0 else (
                 "file", info["base"].lower()
             )
             if key not in groups:
@@ -691,6 +698,10 @@ class ModManager:
                     model=pick("model") or "Mod",
                     category=pick("category"),
                     file_names=[item["base"] for item in items],
+                    source_name=pick("source_name"),
+                    source_md5=pick("source_md5"),
+                    source_date_added=pick("source_date_added") or 0,
+                    source_version=pick("source_version"),
                 )
             )
         return result
@@ -724,83 +735,114 @@ class ModManager:
             key=lambda p: (not _strip_off(p.name).lower().endswith("_dir.vpk"), p.name.lower()),
         )
 
-    def _install_set(
-        self,
-        paths: list[Path],
-        meta: dict | None,
-        preferred_slot: object = _AUTO_SLOT,
-    ) -> InstalledMod:
-        """Ставит набор VPK в свободный слот pakNN (имя, которое читает игра)."""
+    def _install_groups_atomic(
+        self, groups: list[list[Path]], meta: dict | None, archive_name: str = ""
+    ) -> list[InstalledMod]:
+        """Проверяем и готовим весь мод до замены, включая многотомные наборы.
+
+        При ошибке второй/последующей группы не оставляем полуустановленную
+        новую версию. Исходные файлы переименовываются на том же диске,
+        не удаляются до успешного сохранения БД.
+        """
         addons = self.ensure_addons_dir()
-        paths = [path for path in paths if path.is_file()]
-        if not paths:
-            raise ModError("В архиве не нашлось файлов .vpk.")
         meta = dict(meta or {})
-        source_base = self._set_base(paths)
-        if preferred_slot is _AUTO_SLOT:
-            preferred_slot = _pak_slot(source_base)
-        slot = self._choose_slot(
-            addons,
-            preferred_slot if isinstance(preferred_slot, int) else None,
-            meta.get("mod_id"),
-        )
-        # Сохраняем выключенный статус при обновлении; неполный набор из
-        # архива не должен превратиться в активный мод.
-        existing_files = [f for f in addons.iterdir()
-                          if f.is_file() and _pak_slot(f.name) == slot]
-        disabled = bool(existing_files) and all(f.name.lower().endswith(DISABLED_SUFFIX)
-                                                for f in existing_files)
-        new_names: dict[str, Path] = {}
-        for path in paths:
-            name = _renamed_for_slot(_safe_name(path.name, "mod.vpk"), slot)
-            if disabled:
-                name += DISABLED_SUFFIX
-            if name in new_names:
-                raise ModError("В архиве несколько основных файлов или одинаковых частей VPK.")
-            new_names[name] = path
-        new_base = f"pak{slot:02d}_dir.vpk"
-        if all(_is_vpk_chunk(path.name) for path in paths):
-            raise ModError("В архиве есть только части VPK; отсутствует основной файл.")
+        model = str(meta.get("model") or "Mod")
+        mod_id = meta.get("mod_id")
+        if not isinstance(mod_id, int) or isinstance(mod_id, bool) or mod_id <= 0:
+            mod_id = None
+            meta["mod_id"] = None
+        existing = self._mod_slots(mod_id, model)
+        old_slots = {slot for slot, _ in existing}
+        originals = [p for p in addons.iterdir() if p.is_file() and _pak_slot(p.name) in old_slots]
+        used = self._used_slots(addons)
+        allocated: set[int] = set()
+        plans: list[tuple[int, bool, dict[str, Path], dict]] = []
+        prior_disabled = bool(originals) and any(p.name.lower().endswith(DISABLED_SUFFIX) for p in originals)
 
-        # Если это VPK с известной сигнатурой, проверяем ссылки на части до
-        # замены старой версии. Остальные форматы оставляем диагностике.
-        main = next(path for path in paths if not _is_vpk_chunk(path.name))
-        try:
-            with main.open("rb") as fh:
-                known = fh.read(4) == struct.pack("<I", 0x55AA1234)
-            if known:
-                _vpk_resources(paths)
-        except _VpkUnverified:
-            pass
-        except OSError as exc:
-            raise ModError(f"Не удалось прочитать VPK: {exc}") from exc
+        # Подготовка всех планов и структурная проверка без изменения addons.
+        for index, group in enumerate(groups):
+            paths = [p for p in group if p.is_file()]
+            mains = [p for p in paths if not _is_vpk_chunk(p.name)]
+            if len(mains) != 1:
+                raise ModError("В архиве отсутствует основной VPK или несколько основных файлов в одном наборе.")
+            main = mains[0]
+            try:
+                with main.open("rb") as fh:
+                    known = fh.read(4) == struct.pack("<I", 0x55AA1234)
+                if known:
+                    _vpk_resources(paths)
+            except _VpkUnverified:
+                pass
+            except OSError as exc:
+                raise ModError(f"Не удалось прочитать VPK: {exc}") from exc
+            base = self._set_base(paths)
+            if index < len(existing):
+                slot = existing[index][0]
+            else:
+                preferred = _pak_slot(base)
+                slot = preferred if preferred is not None and preferred not in used and preferred not in allocated else None
+                if slot is None:
+                    slot = next((x for x in range(_PAK_MIN, _PAK_MAX + 1)
+                                 if x not in used and x not in allocated), None)
+            if slot is None or slot in allocated:
+                raise ModError("В папке addons не хватает свободных слотов pakNN (максимум 99) для установки.")
+            allocated.add(slot)
+            old_here = [p for p in originals if _pak_slot(p.name) == slot]
+            disabled = (any(p.name.lower().endswith(DISABLED_SUFFIX) for p in old_here)
+                        if old_here else prior_disabled)
+            names: dict[str, Path] = {}
+            for path in paths:
+                name = _renamed_for_slot(_safe_name(path.name, "mod.vpk"), slot)
+                if disabled:
+                    name += DISABLED_SUFFIX
+                if name in names:
+                    raise ModError("В архиве одинаковые части VPK.")
+                names[name] = path
+            item_meta = dict(meta)
+            item_meta.setdefault("mod_name", archive_name or Path(base).stem.removesuffix("_dir") or "mod")
+            item_meta.setdefault("installed_at", time.strftime("%Y-%m-%d %H:%M"))
+            plans.append((slot, disabled, names, item_meta))
+        if not plans:
+            raise ModError("В архиве не нашлось файлов .vpk.")
 
-        # Сначала готовим ВСЕ новые файлы на том же диске. При ошибке копии
-        # старая версия цела; при ошибке замены возвращаем исходные файлы.
-        stage = None
+        db = self._load_db()
+        stage: Path | None = None
         moved: list[tuple[Path, Path]] = []
         committed: list[Path] = []
         keep_stage = False
         try:
             stage = Path(tempfile.mkdtemp(prefix=".dlmm-install-", dir=addons))
-            old = stage / "old"
-            old.mkdir()
-            for name, source in new_names.items():
-                shutil.copy2(source, stage / name)
-            for original in existing_files:
+            old, new = stage / "old", stage / "new"
+            old.mkdir(); new.mkdir()
+            # Текущая БД нужна при ручном восстановлении после аварии питания.
+            (stage / "installed-before.json").write_text(json.dumps(db, ensure_ascii=False), encoding="utf-8")
+            for _, _, names, _ in plans:
+                for name, source in names.items():
+                    shutil.copy2(source, new / name)
+            self._assert_game_closed()
+            for original in originals:
                 saved = old / original.name
                 original.rename(saved)
                 moved.append((original, saved))
-            for name in new_names:
-                dest = addons / name
-                if dest.exists():
-                    raise OSError(f"Файл назначения уже существует: {dest}")
-                (stage / name).rename(dest)
-                committed.append(dest)
-        except OSError as exc:
-            for dest in committed:
+            for _, _, names, _ in plans:
+                for name in names:
+                    dest = addons / name
+                    if dest.exists():
+                        raise OSError(f"Файл назначения уже существует: {dest}")
+                    (new / name).rename(dest)
+                    committed.append(dest)
+            next_db = dict(db)
+            for key in list(next_db):
+                if _pak_slot(key) in old_slots | allocated:
+                    next_db.pop(key)
+            for slot, _, _, item_meta in plans:
+                next_db[f"pak{slot:02d}_dir.vpk"] = item_meta
+            self._save_db(next_db, strict=True)
+        except (OSError, ModError) as exc:
+            # Возвращаем именно перемещённые оригиналы, а не произвольные файлы.
+            for dest in reversed(committed):
                 try:
-                    dest.unlink()
+                    dest.rename(stage / "new" / dest.name)
                 except OSError:
                     keep_stage = True
             for original, saved in reversed(moved):
@@ -817,41 +859,26 @@ class ModManager:
             if stage is not None and not keep_stage:
                 shutil.rmtree(stage, ignore_errors=True)
 
-        db = self._load_db()
-        # Архив может содержать несколько вариантов с одинаковым именем
-        # pakNN. Имя источника не является именем уже установленного файла,
-        # поэтому чужую запись источника ни при каких условиях не удаляем.
-        for key in list(db):
-            if _is_vpk_chunk(key) and _dir_for_chunk(key).lower() == new_base.lower():
-                db.pop(key, None)
-        meta.setdefault(
-            "mod_name", Path(source_base).stem.removesuffix("_dir") or "mod"
-        )
-        meta.setdefault("installed_at", time.strftime("%Y-%m-%d %H:%M"))
-        db[new_base] = meta
-        self._save_db(db)
-
-        size = 0
-        for name in new_names:
-            try:
-                size += (addons / name).stat().st_size
-            except OSError:
-                pass
-        return InstalledMod(
-            file_name=new_base,
-            path=addons / (new_base + DISABLED_SUFFIX if disabled else new_base),
-            size=size,
-            enabled=not disabled,
-            mod_id=meta.get("mod_id"),
-            mod_name=meta.get("mod_name", ""),
-            author=meta.get("author", ""),
-            preview_url=meta.get("preview_url", ""),
-            installed_at=meta.get("installed_at", ""),
-            file_id=meta.get("file_id"),
-            model=meta.get("model", "Mod") or "Mod",
-            category=meta.get("category", ""),
-            file_names=[new_base],
-        )
+        results: list[InstalledMod] = []
+        for slot, disabled, names, item_meta in plans:
+            base = f"pak{slot:02d}_dir.vpk"
+            size = 0
+            for name in names:
+                try:
+                    size += (addons / name).stat().st_size
+                except OSError:
+                    pass
+            results.append(InstalledMod(
+                file_name=base, path=addons / (base + DISABLED_SUFFIX if disabled else base),
+                size=size, enabled=not disabled, mod_id=mod_id,
+                mod_name=item_meta.get("mod_name", ""), author=item_meta.get("author", ""),
+                preview_url=item_meta.get("preview_url", ""), installed_at=item_meta.get("installed_at", ""),
+                file_id=item_meta.get("file_id"), model=model,
+                category=item_meta.get("category", ""), file_names=[base],
+                source_name=item_meta.get("source_name", ""), source_md5=item_meta.get("source_md5", ""),
+                source_date_added=item_meta.get("source_date_added", 0), source_version=item_meta.get("source_version", ""),
+            ))
+        return results
 
     def install_vpk(self, source: Path, meta: dict | None = None) -> InstalledMod:
         """Копирует готовый .vpk (или многотомный набор) в addons.
@@ -868,16 +895,7 @@ class ModManager:
                 f"Ожидался файл .vpk, получен «{source.name}». "
                 "Распакуйте архив и установите .vpk вручную."
             )
-        paths = self._source_set_paths(source)
-        slots = self._mod_slots((meta or {}).get("mod_id"))
-        preferred = slots[0][0] if slots else _AUTO_SLOT
-        installed = self._install_set(paths, meta, preferred)
-        # Если раньше мод состоял из нескольких VPK, а теперь из одного —
-        # лишние наборы убираем, иначе игра загрузит обе версии.
-        for _slot, base in slots:
-            if base.lower() != installed.file_name.lower():
-                self.delete(base)
-        return installed
+        return self._install_groups_atomic([self._source_set_paths(source)], meta)[0]
 
     def set_preview_url(self, file_name: str, preview_url: str) -> None:
         """Запоминает обложку установленного мода для страницы «Установленные»."""
@@ -1026,30 +1044,7 @@ class ModManager:
         self, source: Path, paths: list[Path], meta: dict | None
     ) -> list[InstalledMod]:
         """Ставит .vpk из архива: каждый набор получает свой слот pakNN."""
-        self.ensure_addons_dir()
-        groups = self._group_source_sets(paths)
-        existing = self._mod_slots((meta or {}).get("mod_id"))
-        for group in groups:
-            if len([p for p in group if not _is_vpk_chunk(p.name)]) != 1:
-                raise ModError("В архиве неоднозначный набор VPK; проверьте содержимое.")
-        results: list[InstalledMod] = []
-        reused: set[int] = set()
-        for index, group in enumerate(groups):
-            item_meta = dict(meta or {})
-            item_meta.setdefault("mod_name", source.stem)
-            preferred = existing[index][0] if index < len(existing) else _pak_slot(self._set_base(group))
-            if preferred in reused:
-                preferred = None
-            installed = self._install_set(group, item_meta, preferred)
-            results.append(installed)
-            slot = _pak_slot(installed.file_name)
-            if slot is not None:
-                reused.add(slot)
-        # Новая версия содержит меньше наборов — старые убираем.
-        for slot, base in existing:
-            if slot not in reused:
-                self.delete(base)
-        return results
+        return self._install_groups_atomic(self._group_source_sets(paths), meta, source.stem)
 
     def delete(self, file_name: str) -> None:
         addons = self.ensure_addons_dir()

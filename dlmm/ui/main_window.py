@@ -15,6 +15,7 @@ from PyQt6.QtWidgets import (
     QMainWindow,
     QMessageBox,
     QPushButton,
+    QScrollArea,
     QStackedWidget,
     QVBoxLayout,
     QWidget,
@@ -34,6 +35,10 @@ from dlmm.core.updater import (
 )
 from dlmm.paths import asset
 from dlmm.ui.downloads_panel import DownloadsPanel
+from dlmm.ui.dashboard_page import DashboardPage
+from dlmm.ui.profiles_page import ProfilesPage
+from dlmm.ui.mod_updates_page import ModUpdatesPage
+from dlmm.ui.diagnostics_page import DiagnosticsPage
 from dlmm.ui.installed_page import InstalledPage
 from dlmm.ui.mods_page import ModsPage
 from dlmm.ui.settings_page import SettingsPage
@@ -95,6 +100,10 @@ class MainWindow(QMainWindow):
         self._update_check_worker: ApiWorker | None = None
         self._update_info: UpdateInfo | None = None
         self._manual_update_check = False
+        self._mod_updates_count: int | None = None
+        self._queue_count = 0
+        self._mod_updates_dirty = False
+        self._installed_signature = None
 
         self.setWindowTitle("Deadlock Mod Manager")
         self.resize(*settings.window_size)
@@ -115,12 +124,17 @@ class MainWindow(QMainWindow):
         self._installed_page = InstalledPage(settings, mods, client)
         self._settings_page = SettingsPage(settings, client, mods)
         self._downloads_panel = DownloadsPanel()
+        self._dashboard_page = DashboardPage(settings, client, mods)
+        self._profiles_page = ProfilesPage(settings, mods, can_change=self._can_change_game_files)
+        self._mod_updates_page = ModUpdatesPage(settings, client, mods)
+        self._diagnostics_page = DiagnosticsPage(settings, mods, can_change=self._can_change_game_files)
         self._mods_page.set_downloads_panel(self._downloads_panel)
         self._mods_page.installed_changed.connect(self._installed_page.refresh)
         self._installed_page.changed.connect(self._mods_page.sync_installed_state)
         self._installed_page.import_requested.connect(self._open_collection_import)
         self._installed_page.repair_requested.connect(self.repair_mods)
         self._installed_page.changed.connect(self._update_status)
+        self._installed_page.changed.connect(self._on_installed_files_changed)
         self._mods_page.installed_changed.connect(self._update_status)
         self._settings_page.saved.connect(self._on_settings_saved)
         self._settings_page.repair_requested.connect(self.repair_mods)
@@ -128,6 +142,23 @@ class MainWindow(QMainWindow):
         self._stack.addWidget(self._mods_page)
         self._stack.addWidget(self._installed_page)
         self._stack.addWidget(self._settings_page)
+        self._stack.addWidget(self._dashboard_page)
+        self._stack.addWidget(self._profiles_page)
+        self._stack.addWidget(self._mod_updates_page)
+        self._stack.addWidget(self._diagnostics_page)
+
+        self._dashboard_page.catalog_requested.connect(lambda: self._switch_page(0))
+        self._dashboard_page.install_requested.connect(self._install_from_dashboard)
+        self._dashboard_page.profiles_requested.connect(lambda: self._switch_page(4))
+        self._dashboard_page.updates_requested.connect(lambda: self._switch_page(5))
+        self._dashboard_page.diagnostics_requested.connect(lambda: self._switch_page(6))
+        self._profiles_page.changed.connect(self._after_profile_or_diagnostic_change)
+        self._diagnostics_page.changed.connect(self._after_profile_or_diagnostic_change)
+        self._diagnostics_page.repair_requested.connect(self.repair_mods)
+        self._mod_updates_page.update_requested.connect(self._queue_mod_update)
+        self._mod_updates_page.stats_changed.connect(self._on_mod_update_stats)
+        self._mods_page.queue_changed.connect(self._on_queue_changed)
+        self._mods_page.installed_changed.connect(self._on_installed_files_changed)
 
         content = QWidget()
         content_layout = QVBoxLayout(content)
@@ -142,9 +173,12 @@ class MainWindow(QMainWindow):
         content_layout.addWidget(self._downloads_panel)
         layout.addWidget(content, 1)
         self.setCentralWidget(central)
+        self._installed_signature = self._mod_file_signature()
 
         self._update_status()
-        self._switch_page(0)
+        self._switch_page(3)
+        # Проверяем обновления установленных модов отдельно от обновления самой программы.
+        QTimer.singleShot(4500, self._check_mod_updates_if_installed)
         # Проверка обновлений не должна задерживать первый показ каталога.
         QTimer.singleShot(2500, self._check_updates)
 
@@ -166,6 +200,8 @@ class MainWindow(QMainWindow):
             self._game_mode_label.setText(f"Модов активно: {self._mods.count_enabled()}")
         else:
             self._game_mode_label.setText("Игра ещё не найдена")
+        if hasattr(self, "_dashboard_page"):
+            self._refresh_dashboard_stats()
 
     def _flash_status(self, text: str, ms: int = 5000) -> None:
         """Временное сообщение, после которого возвращается путь к модам."""
@@ -273,12 +309,27 @@ class MainWindow(QMainWindow):
         titles.addWidget(subtitle)
         logo_row.addLayout(titles)
         root.addLayout(logo_row)
-        root.addSpacing(18)
+        root.addSpacing(10)
 
+        nav_scroll = QScrollArea()
+        nav_scroll.setWidgetResizable(True)
+        nav_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        nav_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        nav_scroll.setStyleSheet("QScrollArea { background: transparent; border: 0; } QWidget#navContent { background: transparent; } QPushButton#nav { padding: 5px 12px; font-size: 13px; }")
+        nav_host = QWidget()
+        nav_host.setObjectName("navContent")
+        nav_layout = QVBoxLayout(nav_host)
+        nav_layout.setContentsMargins(0, 0, 0, 0)
+        nav_layout.setSpacing(2)
         self._nav_buttons: list[QPushButton] = []
+        self._nav_indices: list[int] = []
         for caption, index in (
+            ("Главная", 3),
             ("Каталог модов", 0),
             ("Мои моды", 1),
+            ("Профили сборок", 4),
+            ("Обновления модов", 5),
+            ("Диагностика", 6),
             ("Настройки", 2),
         ):
             btn = QPushButton(caption)
@@ -287,9 +338,15 @@ class MainWindow(QMainWindow):
             btn.setCursor(Qt.CursorShape.PointingHandCursor)
             btn.clicked.connect(lambda _=False, i=index: self._switch_page(i))
             self._nav_buttons.append(btn)
-            root.addWidget(btn)
-
-        root.addStretch(1)
+            self._nav_indices.append(index)
+            if index == 5:
+                self._mod_updates_nav = btn
+            nav_layout.addWidget(btn)
+        nav_layout.addStretch(1)
+        nav_scroll.setWidget(nav_host)
+        nav_scroll.setMinimumHeight(100)
+        root.addWidget(nav_scroll, 1)
+        root.addSpacing(5)
 
         launch_panel = QFrame()
         launch_panel.setObjectName("panel")
@@ -315,7 +372,7 @@ class MainWindow(QMainWindow):
         vanilla_btn.setToolTip("Моды не удаляются. После закрытия игры они вернутся автоматически.")
         vanilla_btn.clicked.connect(self.play_vanilla)
         launch_layout.addWidget(vanilla_btn)
-        note = QLabel("Без модов — только на эту игровую сессию. После выхода вернём их автоматически.")
+        note = QLabel("Моды вернутся после выхода.")
         note.setWordWrap(True)
         note.setObjectName("dim")
         launch_layout.addWidget(note)
@@ -340,10 +397,80 @@ class MainWindow(QMainWindow):
 
     def _switch_page(self, index: int) -> None:
         self._stack.setCurrentIndex(index)
-        for i, btn in enumerate(self._nav_buttons):
+        for i, btn in zip(self._nav_indices, self._nav_buttons):
             btn.setChecked(i == index)
         if index == 1:
             self._installed_page.refresh()
+        elif index == 3:
+            self._refresh_dashboard_stats()
+        elif index == 4:
+            self._profiles_page.refresh()
+        elif index == 5:
+            self._mod_updates_page.ensure_loaded()
+        elif index == 6:
+            self._diagnostics_page.refresh()
+
+    def _refresh_dashboard_stats(self) -> None:
+        self._dashboard_page.refresh_stats(self._queue_count, self._mod_updates_count)
+
+    def _on_queue_changed(self, count: int) -> None:
+        self._queue_count = count
+        self._refresh_dashboard_stats()
+        if count == 0 and self._mod_updates_dirty:
+            QTimer.singleShot(800, self._refresh_dirty_updates)
+
+    def _on_mod_update_stats(self, count) -> None:
+        self._mod_updates_count = count if isinstance(count, int) and count >= 0 else None
+        suffix = f"  ·  {count}" if self._mod_updates_count else ""
+        self._mod_updates_nav.setText("Обновления модов" + suffix)
+        self._refresh_dashboard_stats()
+
+    def _check_mod_updates_if_installed(self) -> None:
+        if not self._force_quit and self._queue_count == 0 and not self._mods.is_vanilla_active() and self._mods.list_installed():
+            self._mod_updates_dirty = False
+            self._mod_updates_page.refresh()
+
+    def _install_from_dashboard(self, record) -> None:
+        self._switch_page(0)
+        self._mods_page._on_install_clicked(record)
+
+    def _queue_mod_update(self, record, file_id) -> None:
+        if steam.is_game_running(self._settings.game_process_name) or self._mods.is_vanilla_active():
+            QMessageBox.information(self, "Обновление мода", "Закройте Deadlock и восстановите моды перед обновлением.")
+            return
+        if not self._mods.is_installed(record.mod_id, record.model):
+            QMessageBox.information(self, "Обновление мода", "Мод уже отсутствует. Обновите список.")
+            self._mod_updates_page.refresh()
+            return
+        self._mods_page._request_profile(record, file_id)
+
+    def _after_profile_or_diagnostic_change(self) -> None:
+        self._installed_page.refresh()
+        self._mods_page.sync_installed_state()
+        self._update_status()
+
+    def _mod_file_signature(self):
+        # Переключение профилей/тумблеров не меняет версии файлов.
+        return frozenset((m.model.casefold(), m.mod_id, m.file_id,
+                          m.source_md5, m.source_date_added, m.file_name)
+                         for m in self._mods.list_installed())
+
+    def _on_installed_files_changed(self) -> None:
+        signature = self._mod_file_signature()
+        if signature == self._installed_signature:
+            return
+        self._installed_signature = signature
+        # После обновления файла старые результаты больше недействительны.
+        self._mod_updates_dirty = True
+        self._mod_updates_page.invalidate()
+        self._on_mod_update_stats(None)
+        if self._queue_count == 0:
+            QTimer.singleShot(800, self._refresh_dirty_updates)
+
+    def _refresh_dirty_updates(self):
+        if not self._force_quit and self._queue_count == 0 and self._mod_updates_dirty and not self._mods.is_vanilla_active():
+            self._mod_updates_dirty = False
+            self._mod_updates_page.refresh()
 
     # ------------------------------------------------------------- запуск
     def _ensure_game_path(self) -> bool:
@@ -383,9 +510,10 @@ class MainWindow(QMainWindow):
             self._update_status()
             return
         self._settings_page.sync_from_settings()
-        self._installed_page.refresh()
-        self._mods_page.sync_installed_state()
-        self._update_status()
+        self._after_profile_or_diagnostic_change()
+        self._on_installed_files_changed()
+        if self._stack.currentIndex() == 6:
+            self._diagnostics_page.refresh()
         lines = [
             f"Папка игры: {report.game_path}",
             "Папка модов проверена.",
@@ -565,6 +693,7 @@ class MainWindow(QMainWindow):
         self._client.base_url = self._settings.api_base_url.rstrip("/")
         self._client.mirror = self._settings.download_mirror.strip().rstrip("/")
         self._installed_page.refresh()
+        self._on_installed_files_changed()
         self._update_status()
         self._flash_status("Настройки сохранены", 5000)
 
@@ -652,13 +781,17 @@ class MainWindow(QMainWindow):
             if update_worker.isRunning():
                 update_worker.terminate()
                 update_worker.wait(1000)
-        try:
-            self._mods_page.shutdown()
-            self._installed_page.shutdown()
-            self._settings_page.shutdown()
-            self._update_banner.shutdown()
-        except Exception:  # noqa: BLE001 — при выходе не роняем приложение
-            pass
+        # Даже если один виджет не смог завершить работу, остальные потоки
+        # должны получить сигнал завершения.
+        for page in (self._mods_page, self._installed_page, self._settings_page,
+                     self._dashboard_page, self._profiles_page,
+                     self._mod_updates_page, self._diagnostics_page, self._update_banner):
+            try:
+                shutdown = getattr(page, "shutdown", None)
+                if shutdown is not None:
+                    shutdown()
+            except Exception:
+                logger.warning("Ошибка завершения фоновой задачи", exc_info=True)
         try:
             if not vanilla_waiting and self._mods.is_vanilla_active() and not steam.is_game_running(
                 self._settings.game_process_name
