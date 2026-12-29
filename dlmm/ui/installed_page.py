@@ -24,6 +24,7 @@ from PyQt6.QtWidgets import (
     QPushButton,
     QScrollArea,
     QSizePolicy,
+    QStackedWidget,
     QVBoxLayout,
     QWidget,
 )
@@ -57,26 +58,27 @@ class ModSwitch(QAbstractButton):
         self.setChecked(mod.enabled)
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.setAccessibleName(f"Включить мод: {mod.mod_name or mod.file_name}")
+        action = "Выключить" if mod.enabled else "Включить"
+        self.setAccessibleName(f"{action} мод: {mod.mod_name or mod.file_name}")
         self.setAccessibleDescription("Нажмите пробел, чтобы переключить мод")
         self.setToolTip("Включить или отключить мод без удаления его файлов")
-        self.setFixedSize(52, 30)
+        self.setFixedSize(54, 30)
 
     def paintEvent(self, event) -> None:  # noqa: N802 (Qt API)
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-        track = QRectF(3, 5, 46, 20)
+        track = QRectF(3, 4, 48, 22)
         active = self.isChecked()
-        painter.setBrush(QColor(ACCENT if active else CARD_HOVER))
-        painter.setPen(QPen(QColor(ACCENT_LIGHT if active else BORDER), 1.0))
-        painter.drawRoundedRect(track, 10, 10)
+        painter.setBrush(QColor(OK if active else CARD_HOVER))
+        painter.setPen(QPen(QColor(OK if active else BORDER), 1.0))
+        painter.drawRoundedRect(track, 11, 11)
         painter.setPen(Qt.PenStyle.NoPen)
         painter.setBrush(QColor(TEXT if active else DIM))
-        painter.drawEllipse(QRectF(30 if active else 6, 8, 14, 14))
+        painter.drawEllipse(QRectF(30 if active else 6, 7, 16, 16))
         if self.hasFocus():
             painter.setBrush(Qt.BrushStyle.NoBrush)
             painter.setPen(QPen(QColor(ACCENT_LIGHT), 1.5, Qt.PenStyle.DashLine))
-            painter.drawRoundedRect(QRectF(1, 2, 50, 26), 12, 12)
+            painter.drawRoundedRect(QRectF(1, 1, 52, 28), 13, 13)
         painter.end()
 
 
@@ -87,8 +89,8 @@ class _Preview(QLabel):
         super().__init__(parent)
         self._source = QPixmap()
         self.setObjectName("preview")
-        self.setFixedHeight(126)
-        self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+        self.setFixedSize(176, 99)
+        self.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
         self.setAlignment(Qt.AlignmentFlag.AlignCenter)
 
     def set_source(self, pixmap: QPixmap) -> None:
@@ -111,7 +113,7 @@ class _Preview(QLabel):
 
 
 class InstalledCard(QFrame):
-    """Один мод, в том числе составной VPK, с обложкой и своими действиями."""
+    """Плотная строка библиотеки: обложка, сведения и действия справа."""
 
     toggle_requested = pyqtSignal(object, bool)
     delete_requested = pyqtSignal(object)
@@ -122,58 +124,92 @@ class InstalledCard(QFrame):
         self.setObjectName("installedCard")
         self.setProperty("active", mod.enabled)
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
-        layout = QVBoxLayout(self)
-        layout.setContentsMargins(11, 11, 11, 10)
-        layout.setSpacing(7)
-        self.preview = _Preview()
-        layout.addWidget(self.preview)
+        self._row_width = 0
+        layout = QHBoxLayout(self)
+        layout.setContentsMargins(10, 10, 11, 10)
+        layout.setSpacing(12)
 
+        self.preview = _Preview()
+        layout.addWidget(self.preview, 0, Qt.AlignmentFlag.AlignVCenter)
+
+        details = QWidget()
+        details.setObjectName("installedDetails")
+        details.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        detail_layout = QVBoxLayout(details)
+        detail_layout.setContentsMargins(0, 0, 0, 0)
+        detail_layout.setSpacing(5)
         self.name_label = QLabel(mod.mod_name or mod.file_name)
         self.name_label.setTextFormat(Qt.TextFormat.PlainText)
         self.name_label.setObjectName("installedName")
         self.name_label.setWordWrap(True)
         self.name_label.setFixedHeight(42)
-        self.name_label.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop)
+        self.name_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+        self.name_label.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
         files = mod.file_names or [mod.file_name]
         detail = f"{mod.mod_name or mod.file_name}\nФайлы: {', '.join(files)}"
         if mod.category:
             detail += "\nКатегория: " + mod.category
         self.name_label.setToolTip(detail)
         self.preview.setToolTip(detail)
-        layout.addWidget(self.name_label)
+        detail_layout.addWidget(self.name_label)
 
         self.meta_label = QLabel(f"{mod.author or 'Автор неизвестен'} · {human_size(mod.size)}")
         self.meta_label.setTextFormat(Qt.TextFormat.PlainText)
         self.meta_label.setObjectName("dim")
         self.meta_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
         self.meta_label.setToolTip(self.meta_label.text())
-        layout.addWidget(self.meta_label)
-        self.category_label = QLabel((mod.category or ("Звук" if mod.model.casefold() == "sound" else "Мод"))
-                                     + (f" · файлов: {len(files)}" if len(files) > 1 else ""))
+        detail_layout.addWidget(self.meta_label)
+        self.category_label = QLabel(
+            (mod.category or ("Звук" if mod.model.casefold() == "sound" else "Мод"))
+            + (f" · файлов: {len(files)}" if len(files) > 1 else "")
+        )
         self.category_label.setTextFormat(Qt.TextFormat.PlainText)
         self.category_label.setObjectName("installedCategory")
         self.category_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
         self.category_label.setToolTip(self.category_label.text())
-        layout.addWidget(self.category_label)
+        detail_layout.addWidget(self.category_label)
+        detail_layout.addStretch(1)
+        layout.addWidget(details, 1)
 
-        actions = QHBoxLayout()
-        actions.setSpacing(6)
+        actions = QWidget()
+        actions.setObjectName("installedActions")
+        actions.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Preferred)
+        action_layout = QVBoxLayout(actions)
+        action_layout.setContentsMargins(0, 0, 0, 0)
+        action_layout.setSpacing(6)
+        action_layout.setAlignment(Qt.AlignmentFlag.AlignVCenter)
+        status = QHBoxLayout()
+        status.setSpacing(4)
+        self.state_label = QLabel("Включён" if mod.enabled else "Выключен")
+        self.state_label.setObjectName("installedOn" if mod.enabled else "dim")
+        if mod.enabled:
+            # Статус включения виден независимо от акцентной палитры темы.
+            self.state_label.setStyleSheet(f"QLabel {{ color: {OK}; font-weight: 600; }}")
         self.toggle = ModSwitch(mod)
         self.toggle.toggled.connect(self._request_toggle)
-        self.state_label = QLabel("Активен" if mod.enabled else "Выключен")
-        self.state_label.setObjectName("installedOn" if mod.enabled else "dim")
-        actions.addWidget(self.toggle)
-        actions.addWidget(self.state_label)
-        actions.addStretch(1)
+        status.addWidget(self.state_label)
+        status.addWidget(self.toggle)
+        action_layout.addLayout(status)
+
         self.delete_btn = QPushButton("Удалить")
         self.delete_btn.setObjectName("installedDelete")
         self.delete_btn.setAccessibleName(f"Удалить мод: {mod.mod_name or mod.file_name}")
+        self.delete_btn.setToolTip("Удалить файлы этого мода; потребуется подтверждение")
         self.delete_btn.clicked.connect(lambda: self.delete_requested.emit(mod))
-        actions.addWidget(self.delete_btn)
-        layout.addLayout(actions)
+        action_layout.addWidget(self.delete_btn)
+        layout.addWidget(actions, 0, Qt.AlignmentFlag.AlignVCenter)
+
+    def set_row_width(self, width: int) -> None:
+        """Обложка растёт вместе с колонкой, но оставляет место названию."""
+        width = max(1, int(width))
+        if self._row_width == width:
+            return
+        self._row_width = width
+        cover_w = min(210, max(100, int(width * 0.32)))
+        self.preview.setFixedSize(cover_w, max(66, round(cover_w * 9 / 16)))
+        self.updateGeometry()
 
     def _request_toggle(self, enabled: bool) -> None:
-        # Пока диск не подтвердил изменение, запретить повторное нажатие.
         self.toggle.setEnabled(False)
         self.toggle_requested.emit(self.mod, enabled)
 
@@ -226,11 +262,11 @@ class InstalledPage(QWidget):
 
         root = QVBoxLayout(self)
         root.setContentsMargins(20, 16, 20, 12)
-        root.setSpacing(10)
+        root.setSpacing(9)
 
         head = QVBoxLayout()
-        head.setSpacing(4)
-        title = QLabel("УСТАНОВЛЕННЫЕ МОДЫ")
+        head.setSpacing(5)
+        title = QLabel("Мои моды")
         title.setObjectName("sectionTitle")
         self._count_label = QLabel()
         self._count_label.setObjectName("installedSummary")
@@ -238,7 +274,7 @@ class InstalledPage(QWidget):
         head.addWidget(self._count_label)
         root.addLayout(head)
 
-        actions = FlowLayout(h_spacing=7, v_spacing=6)
+        actions = FlowLayout(h_spacing=7, v_spacing=5)
         self._share_btn = QPushButton("Поделиться сборкой")
         self._share_btn.setObjectName("gold")
         self._share_btn.setToolTip("Скопировать список модов для импорта другим игроком")
@@ -246,12 +282,9 @@ class InstalledPage(QWidget):
         self._import_btn = QPushButton("Импорт сборки")
         self._import_btn.setToolTip("Вставить сборку и скачать все моды по очереди")
         self._import_btn.clicked.connect(lambda: self.import_requested.emit(""))
-        refresh_btn = QPushButton("Обновить список")
+        refresh_btn = QPushButton("Обновить")
         refresh_btn.clicked.connect(self.refresh)
-        actions.addWidget(self._share_btn)
-        actions.addWidget(self._import_btn)
-        actions.addWidget(refresh_btn)
-        root.addLayout(actions)
+        # Действия будут собраны ниже в одну переносимую панель.
 
         # Предупреждение: после обновления игры Steam заменяет gameinfo.gi,
         # и моды перестают загружаться. Показываем это прямо на странице.
@@ -276,8 +309,7 @@ class InstalledPage(QWidget):
         camera_layout = QHBoxLayout(self._camera_bar)
         camera_layout.setContentsMargins(0, 0, 0, 0)
         self._camera_label = QLabel(
-            "Установлены моды моделей/скинов. Если камера в игре застряла "
-            "после обновления Deadlock — отключите такие моды."
+            "Камера застревает? Для проверки отключите устаревшие модели и скины."
         )
         self._camera_label.setObjectName("warn")
         self._camera_label.setWordWrap(True)
@@ -285,7 +317,7 @@ class InstalledPage(QWidget):
         self._camera_bar.setVisible(False)
         root.addWidget(self._camera_bar)
 
-        toolbar = FlowLayout(h_spacing=7, v_spacing=6)
+        toolbar = actions
         self._folder_btn = QPushButton("Папка модов")
         self._folder_btn.clicked.connect(self._open_folder)
         self._repair_btn = QPushButton("Починить моды")
@@ -305,11 +337,14 @@ class InstalledPage(QWidget):
         toolbar.addWidget(self._safe_btn)
         toolbar.addWidget(self._camera_help_btn)
         toolbar.addWidget(self._folder_btn)
-        root.addLayout(toolbar)
+        toolbar.addWidget(self._share_btn)
+        toolbar.addWidget(self._import_btn)
+        toolbar.addWidget(refresh_btn)
 
         filters = QHBoxLayout()
         self._search = QLineEdit()
-        self._search.setPlaceholderText("Найти по названию, автору или категории…")
+        self._search.setPlaceholderText("Поиск по моим модам…")
+        self._search.setToolTip("Ищет по названию, автору, категории и имени VPK")
         self._search.setClearButtonEnabled(True)
         self._search.setAccessibleName("Поиск по установленным модам")
         self._search.textChanged.connect(self._layout_cards)
@@ -319,7 +354,12 @@ class InstalledPage(QWidget):
         self._status_filter.currentIndexChanged.connect(self._layout_cards)
         filters.addWidget(self._search, 1)
         filters.addWidget(self._status_filter)
+        self._shown_label = QLabel()
+        self._shown_label.setObjectName("dim")
+        self._shown_label.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        filters.addWidget(self._shown_label)
         root.addLayout(filters)
+        root.addLayout(toolbar)
 
         self._scroll = QScrollArea()
         self._scroll.setWidgetResizable(True)
@@ -328,15 +368,30 @@ class InstalledPage(QWidget):
         self._card_host = QWidget()
         self._grid = QGridLayout(self._card_host)
         self._grid.setContentsMargins(0, 0, 2, 2)
-        self._grid.setSpacing(10)
+        self._grid.setSpacing(8)
         self._grid.setAlignment(Qt.AlignmentFlag.AlignTop)
         self._scroll.setWidget(self._card_host)
+        self._library_stack = QStackedWidget()
+        self._library_stack.addWidget(self._scroll)
+        self._empty_panel = QFrame()
+        self._empty_panel.setObjectName("panel")
+        empty_layout = QVBoxLayout(self._empty_panel)
+        empty_layout.setContentsMargins(24, 24, 24, 24)
+        empty_layout.setSpacing(10)
+        empty_layout.addStretch(1)
         self._empty_label = QLabel()
         self._empty_label.setObjectName("installedEmpty")
         self._empty_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self._empty_label.setWordWrap(True)
-        root.addWidget(self._empty_label)
-        root.addWidget(self._scroll, 1)
+        self._empty_label.setStyleSheet(f"QLabel {{ color: {DIM}; background: transparent; border: 0; font-size: 15px; }}")
+        empty_layout.addWidget(self._empty_label)
+        self._reset_filters = QPushButton("Сбросить фильтр")
+        self._reset_filters.setObjectName("gold")
+        self._reset_filters.clicked.connect(self._clear_filters)
+        empty_layout.addWidget(self._reset_filters, 0, Qt.AlignmentFlag.AlignHCenter)
+        empty_layout.addStretch(1)
+        self._library_stack.addWidget(self._empty_panel)
+        root.addWidget(self._library_stack, 1)
 
         self._hint_label = QLabel()
         self._hint_label.setObjectName("dim")
@@ -368,7 +423,7 @@ class InstalledPage(QWidget):
             self._apply_row_icon(mod, card.preview)
         count_enabled = sum(mod.enabled for mod in mods)
         self._count_label.setText(
-            f"Всего: {len(mods)}   ·   Активно: {count_enabled}   ·   Выключено: {len(mods)-count_enabled}"
+            f"Всего: {len(mods)}   ·   Включено: {count_enabled}   ·   Выключено: {len(mods)-count_enabled}"
         )
         self._layout_cards()
         self._scroll.verticalScrollBar().setValue(scroll)
@@ -423,9 +478,7 @@ class InstalledPage(QWidget):
             )
         else:
             self._hint_label.setText(
-                "Файлы лежат в game/citadel/addons и называются pakNN_dir.vpk. "
-                "Переключатели сохраняют файлы; выключенные моды не загружаются игрой. "
-                "Составные моды показаны одной карточкой."
+                "Выключенные моды не загружаются игрой; файлы остаются на диске."
             )
         self._share_btn.setEnabled(bool(mods))
 
@@ -443,7 +496,10 @@ class InstalledPage(QWidget):
         while self._grid.count():
             self._grid.takeAt(0)
         width = self._scroll.viewport().width() - 2
-        cols = max(1, min(5, (width + 10) // 265))
+        # Горизонтальные карточки читаемы от ~470 px; широкое окно
+        # использует две/три колонки без мелких обложек и названий.
+        gap = self._grid.horizontalSpacing()
+        cols = max(1, min(3, (max(0, width) + gap) // 500))
         for card in self._cards:
             mod = card.mod
             haystack = " ".join([mod.mod_name, mod.file_name, mod.author, mod.category,
@@ -457,14 +513,23 @@ class InstalledPage(QWidget):
             self._grid.setColumnStretch(col, 1 if col < cols else 0)
             self._grid.setColumnMinimumWidth(col, 0)
         self._layout_cols = cols
+        card_width = max(1, (width - gap * (cols - 1)) // cols)
         for i, card in enumerate(shown):
+            card.set_row_width(card_width)
             self._grid.addWidget(card, i // cols, i % cols)
-        empty_text = ("Ничего не найдено. Измените поиск или фильтр." if self._cards
-                      else "Здесь будут ваши моды.\nДобавьте моды из каталога.")
+        self._shown_label.setText(f"{len(shown)} / {len(self._cards)}")
+        empty_text = ("Ничего не найдено.\nПопробуйте другой запрос или сбросьте фильтр." if self._cards
+                      else "Ваша коллекция пока пуста.\nУстановите любой мод в каталоге, чтобы управлять им здесь.")
         if not self._cards and getattr(self._mods, "is_vanilla_active", lambda: False)():
             empty_text = "Ваши моды сохранены.\nСейчас выбран запуск без модов."
         self._empty_label.setText(empty_text)
-        self._empty_label.setVisible(not shown)
+        self._reset_filters.setVisible(bool(self._cards) and not shown)
+        self._library_stack.setCurrentWidget(self._scroll if shown else self._empty_panel)
+
+    def _clear_filters(self) -> None:
+        self._search.clear()
+        self._status_filter.setCurrentIndex(0)
+        self._layout_cards()
 
     def _schedule_toggle(self, mod: InstalledMod, enabled: bool) -> None:
         # Не уничтожать сигналивший виджет внутри обработки нажатия.

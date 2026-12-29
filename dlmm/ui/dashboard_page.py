@@ -13,7 +13,7 @@ import time
 
 import requests
 from PyQt6.QtCore import QEvent, QRectF, QSize, Qt, QTimer, QUrl, pyqtSignal
-from PyQt6.QtGui import QColor, QPainter, QPainterPath, QPixmap
+from PyQt6.QtGui import QColor, QLinearGradient, QPainter, QPainterPath, QPen, QPixmap
 from PyQt6.QtWidgets import (
     QBoxLayout, QFrame, QGridLayout, QHBoxLayout, QLabel, QPushButton,
     QScrollArea, QSizePolicy, QVBoxLayout, QWidget,
@@ -147,12 +147,23 @@ def _trusted_cover(url: str) -> bool:
             and not parsed.userInfo())
 
 
+def _backdrop_source(pixmap: QPixmap, rect: QRectF) -> QRectF:
+    """Заполнение декоративного фона; основной кадр рисуется отдельно целиком."""
+    w, h = pixmap.width(), pixmap.height()
+    ratio = rect.width() / rect.height()
+    return (QRectF((w - h * ratio) / 2, 0, h * ratio, h) if w / h > ratio
+            else QRectF(0, (h - w / ratio) / 2, w, w / ratio))
+
+
 class _Cover(QWidget):
-    """Целая обложка без обрезки и растяжения; поля дополняют фон карточки."""
+    """Целый кадр на мягком фоне из той же обложки, без потери исходных краёв."""
+
+    image_changed = pyqtSignal()
 
     def __init__(self, height: int = 128, parent=None, *, max_height: int = 240) -> None:
         super().__init__(parent)
         self._pixmap = QPixmap()
+        self._backdrop = QPixmap()
         self._letter = "?"
         self._min_height = height
         self._max_height = max(height, max_height)
@@ -162,18 +173,27 @@ class _Cover(QWidget):
 
     def set_record(self, record: ModRecord) -> None:
         self._pixmap = QPixmap()
+        self._backdrop = QPixmap()
         self._letter = (record.name.strip()[:1] or "?").upper()
         self.setAccessibleName("Обложка: " + record.name)
         self.update()
+        self.image_changed.emit()
 
     def set_pixmap(self, pixmap: QPixmap) -> None:
         self._pixmap = pixmap
+        # Уменьшенная копия даёт мягкий, тяжело различимый фон почти бесплатно.
+        self._backdrop = pixmap.scaled(QSize(32, 24), Qt.AspectRatioMode.KeepAspectRatio,
+                                       Qt.TransformationMode.SmoothTransformation)
         self.update()
+        self.image_changed.emit()
+
+    def height_for_width(self, width: int) -> int:
+        return max(self._min_height, min(self._max_height, round(width * 9 / 16)))
 
     def resizeEvent(self, event) -> None:  # noqa: N802 (Qt API)
         super().resizeEvent(event)
         # Обычный видеокадр 16:9 не превращается в узкую полосу при широком окне.
-        height = max(self._min_height, min(self._max_height, round(self.width() * 9 / 16)))
+        height = self.height_for_width(self.width())
         if self.height() != height:
             self.setFixedHeight(height)
 
@@ -197,6 +217,12 @@ class _Cover(QWidget):
         path = QPainterPath()
         path.addRoundedRect(rect, 9.0, 9.0)
         p.fillPath(path, QColor(CARD_A))
+        if not self._backdrop.isNull() and rect.width() > 0 and rect.height() > 0:
+            p.save()
+            p.setClipPath(path)
+            p.setOpacity(0.33)
+            p.drawPixmap(rect, self._backdrop, _backdrop_source(self._backdrop, rect))
+            p.restore()
         target = self._image_rect()
         if not target.isEmpty():
             p.drawPixmap(target, self._pixmap, QRectF(self._pixmap.rect()))
@@ -229,15 +255,20 @@ class _Stat(QFrame):
     def __init__(self, title: str, hint: str, parent=None) -> None:
         super().__init__(parent)
         self.setObjectName("dashboardStat")
-        box = QVBoxLayout(self)
-        box.setContentsMargins(12, 10, 12, 9)
-        box.setSpacing(3)
-        box.addWidget(_Text(title, "dashboardStatTitle"))
+        box = QHBoxLayout(self)
+        box.setContentsMargins(13, 11, 12, 11)
+        box.setSpacing(10)
         self.value = _Text("—", "dashboardValue", False)
         self.value.setAccessibleName(title)
+        self.value.setMinimumWidth(42)
+        self.value.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Minimum)
         box.addWidget(self.value)
+        info = QVBoxLayout()
+        info.setSpacing(2)
+        info.addWidget(_Text(title, "dashboardStatTitle"))
         self.hint = _Text(hint)
-        box.addWidget(self.hint)
+        info.addWidget(self.hint)
+        box.addLayout(info, 1)
 
     def update_value(self, value: int | None, hint: str | None = None) -> None:
         self.value.setText("—" if value is None else str(value))
@@ -253,34 +284,42 @@ class _DashCard(QFrame):
         self.record = record
         self.setObjectName("dashboardCard")
         root = QVBoxLayout(self)
-        root.setContentsMargins(10, 10, 10, 10)
+        root.setContentsMargins(8, 8, 8, 9)
         root.setSpacing(5)
-        self.cover = _Cover(128)
+        self.cover = _Cover(112, max_height=165)
         self.cover.set_record(record)
         root.addWidget(self.cover)
         name = _Text(record.name, "dashboardCardName")
-        name.setFixedHeight(39)
+        name.setFixedHeight(36)
         name.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop)
         name.setToolTip(record.name)
         root.addWidget(name)
-        info = _Text(" · ".join([record.category or "Мод", record.author or "Автор неизвестен"]))
-        info.setFixedHeight(34)
-        info.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop)
+        info = _Text(" · ".join([record.category or "Мод", record.author or "Автор неизвестен"]), wrap=False)
+        info.setFixedHeight(18)
         info.setToolTip(info.text())
         root.addWidget(info)
-        self.metrics = _Text(f"{human_count(record.likes)} лайков · {_day(record.date_added)}", "dashboardMetric")
-        self.metrics.setFixedHeight(30)
-        self.metrics.setToolTip("Лайки и дата добавления на GameBanana")
-        root.addWidget(self.metrics)
+        row = QHBoxLayout()
+        row.setSpacing(5)
+        self.metrics = _Text(f"{human_count(record.likes)} лайков", "dashboardMetric", False)
+        self.metrics.setToolTip(f"Лайки: {record.likes} · добавлен {_day(record.date_added)} на GameBanana")
         if record.obsolete is True:
-            self.metrics.full("Устаревший по данным GameBanana")
+            self.metrics.full("Устарел")
+            self.metrics.setToolTip("Устаревший по данным GameBanana; проверьте совместимость")
             self.metrics.setObjectName("warn")
+        row.addWidget(self.metrics, 1)
         self.action = QPushButton("Установить")
-        self.action.setObjectName("gold")
+        self.action.setObjectName("dashboardCardAction")
         self.action.setAccessibleName("Установить мод: " + record.name)
         self.action.clicked.connect(lambda: self.install_requested.emit(record))
-        root.addWidget(self.action)
-        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        row.addWidget(self.action)
+        root.addLayout(row)
+        self.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
+
+    def set_card_width(self, width: int) -> None:
+        self.setFixedWidth(width)
+        self.cover.setFixedHeight(self.cover.height_for_width(width - 18))
+        self.layout().activate()
+        self.setFixedHeight(self.layout().sizeHint().height())
 
     def set_installed(self, installed: bool) -> None:
         self.action.setText("Установлен" if installed else "Установить")
@@ -289,39 +328,109 @@ class _DashCard(QFrame):
 
 
 class _Featured(QFrame):
+    """Витрина: мягкий широкоформатный фон, отдельный целый кадр и крупный CTA."""
+
     install_requested = pyqtSignal(object)
     catalog_requested = pyqtSignal()
 
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
         self.record: ModRecord | None = None
+        self._compact: bool | None = None
         self.setObjectName("dashboardFeatured")
         root = QVBoxLayout(self)
-        root.setContentsMargins(13, 12, 13, 13)
-        root.setSpacing(8)
-        root.addWidget(_Text("РЕКОМЕНДОВАННЫЙ МОД", "dashboardOverline"))
+        root.setContentsMargins(22, 18, 19, 18)
+        root.setSpacing(0)
         self.body = QBoxLayout(QBoxLayout.Direction.LeftToRight)
-        self.body.setSpacing(15)
-        self.cover = _Cover(204, max_height=360)
-        self.cover.hide()
-        self.body.addWidget(self.cover, 3)
-        text = QWidget()
-        col = QVBoxLayout(text)
-        col.setContentsMargins(0, 0, 0, 0)
-        col.setSpacing(6)
+        self.body.setSpacing(20)
+        self.text = QWidget()
+        col = QVBoxLayout(self.text)
+        col.setContentsMargins(2, 4, 0, 4)
+        col.setSpacing(8)
+        col.addStretch(1)
+        self.overline = _Text("ИЗ КАТАЛОГА  /  РЕКОМЕНДУЕМ", "dashboardHeroKicker", False)
+        col.addWidget(self.overline)
         self.name = _Text("Подборка загружается…", "dashboardFeaturedName")
+        self.name.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
         col.addWidget(self.name)
-        self.meta = _Text("GameBanana · настоящие моды из каталога")
+        self.meta = _Text("GameBanana · настоящие моды из каталога", "dashboardHeroMeta")
         col.addWidget(self.meta)
+        self.metrics = _Text("", "dashboardHeroMetrics", False)
+        col.addWidget(self.metrics)
+        self.metrics.hide()
         self.blurb = _Text("Подборка по популярности на GameBanana. Совместимость с версией игры проверяйте перед установкой.")
         col.addWidget(self.blurb)
-        col.addStretch(1)
+        col.addSpacing(6)
+        actions = QHBoxLayout()
+        actions.setSpacing(8)
         self.action = QPushButton("Открыть каталог")
-        self.action.setObjectName("primary")
+        self.action.setObjectName("dashboardHeroAction")
         self.action.clicked.connect(self._activate)
-        col.addWidget(self.action)
-        self.body.addWidget(text, 2)
+        actions.addWidget(self.action, 1)
+        self.catalog = QPushButton("В каталог →")
+        self.catalog.setObjectName("dashboardHeroCatalog")
+        self.catalog.clicked.connect(self.catalog_requested.emit)
+        actions.addWidget(self.catalog)
+        self.catalog.hide()
+        col.addLayout(actions)
+        col.addStretch(1)
+        self.body.addWidget(self.text, 4)
+        self.cover = _Cover(194, max_height=340)
+        self.cover.image_changed.connect(self.update)
+        self.cover.hide()
+        self.body.addWidget(self.cover, 6)
         root.addLayout(self.body)
+
+    def set_compact(self, compact: bool) -> None:
+        # В узком окне изображение и описание помещаются почти в один экран.
+        if self._compact == compact:
+            return
+        self._compact = compact
+        self.cover._min_height = 168 if compact else 194
+        self.cover._max_height = 220 if compact else 340
+        self.cover.setFixedHeight(self.cover.height_for_width(self.cover.width()))
+        self.name.setStyleSheet("font-size: 23px;" if compact else "")
+        self.text.layout().setSpacing(6 if compact else 8)
+        self.layout().setContentsMargins(15, 13, 15, 13) if compact else self.layout().setContentsMargins(22, 18, 19, 18)
+        # В узком окне обложка первой, описание непосредственно под ней.
+        self.body.setDirection(QBoxLayout.Direction.TopToBottom if compact else QBoxLayout.Direction.LeftToRight)
+        first = self.cover if compact else self.text
+        if self.body.itemAt(0).widget() is not first:
+            self.body.removeWidget(first)
+            self.body.insertWidget(0, first, 6 if compact else 4)
+        self.body.setStretchFactor(self.cover, 6)
+        self.body.setStretchFactor(self.text, 4)
+        self.body.setSpacing(11 if compact else 20)
+
+    def paintEvent(self, event) -> None:  # noqa: N802 (Qt API)
+        # Фоновый кадр размывается только как декоративный слой. Передний кадр
+        # всегда прорисовывает _Cover без crop и без растягивания.
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
+        rect = QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
+        outline = QPainterPath()
+        outline.addRoundedRect(rect, 14, 14)
+        painter.setClipPath(outline)
+        base = QLinearGradient(rect.topLeft(), rect.bottomRight())
+        base.setColorAt(0, QColor("#202923"))
+        base.setColorAt(0.5, QColor(CARD_A))
+        base.setColorAt(1, QColor("#101613"))
+        painter.fillPath(outline, base)
+        if self.record and not self.cover._backdrop.isNull():
+            painter.save()
+            painter.setOpacity(0.42)
+            painter.drawPixmap(rect, self.cover._backdrop, _backdrop_source(self.cover._backdrop, rect))
+            painter.restore()
+            shade = QLinearGradient(rect.topLeft(), rect.topRight())
+            shade.setColorAt(0, QColor(9, 14, 12, 222))
+            shade.setColorAt(0.45, QColor(9, 14, 12, 187))
+            shade.setColorAt(1, QColor(9, 14, 12, 76))
+            painter.fillRect(rect, shade)
+        painter.setClipping(False)
+        painter.setPen(QPen(QColor(ACCENT_DARK), 1.0))
+        painter.drawPath(outline)
+        painter.end()
 
     def _activate(self) -> None:
         if self.record is None:
@@ -333,19 +442,27 @@ class _Featured(QFrame):
         self.record = record
         if record is None:
             self.cover.hide()
+            self.catalog.hide()
+            self.metrics.hide()
             self.name.full(message)
             self.meta.full("Подборка по данным GameBanana")
+            self.blurb.full("Откройте каталог, чтобы найти моды, звуки и оформление игры.")
             self.action.setText("Открыть каталог")
             self.action.setEnabled(True)
             self.action.setAccessibleName("Открыть каталог модов")
+            self.update()
             return
         self.cover.show()
+        self.catalog.show()
         self.cover.set_record(record)
         self.name.full(record.name)
-        self.meta.full(f"{record.category or 'Мод'} · {record.author or 'Автор неизвестен'} · {human_count(record.likes)} лайков")
+        self.meta.full(f"{record.category or 'Мод'}  ·  Автор: {record.author or 'неизвестен'}")
+        self.metrics.full(f"{human_count(record.likes)} лайков  ·  {human_count(record.views)} просмотров")
+        self.metrics.show()
         self.action.setText("Установить мод")
         self.action.setEnabled(True)
         self.action.setAccessibleName("Установить мод: " + record.name)
+        self.update()
 
     def set_installed(self, installed: bool) -> None:
         if self.record is not None:
@@ -354,25 +471,80 @@ class _Featured(QFrame):
             self.action.setAccessibleName(self.action.text() + ": " + self.record.name)
 
 
+class _Rail(QScrollArea):
+    """Обычное колесо прокручивает страницу; горизонтальный жест — полку."""
+
+    def wheelEvent(self, event) -> None:  # noqa: N802 (Qt API)
+        dx = event.pixelDelta().x() or event.angleDelta().x()
+        if not dx and event.modifiers() & Qt.KeyboardModifier.ShiftModifier:
+            dx = event.pixelDelta().y() or event.angleDelta().y()
+        if dx:
+            bar = self.horizontalScrollBar()
+            bar.setValue(bar.value() - dx)
+            event.accept()
+        else:
+            event.ignore()
+
+
 class _Section(QWidget):
+    """Одна горизонтальная полка: листается кнопками, скроллбаром и клавиатурой."""
+
+    catalog_requested = pyqtSignal()
+
     def __init__(self, title: str, description: str, parent=None) -> None:
         super().__init__(parent)
         self.cards: list[_DashCard] = []
         self._cols = 0
+        self._card_width = 220
         root = QVBoxLayout(self)
         root.setContentsMargins(0, 0, 0, 0)
         root.setSpacing(6)
-        root.addWidget(_Text(title, "dashboardSection"))
-        root.addWidget(_Text(description))
+        head = QHBoxLayout()
+        head.setSpacing(7)
+        head.addWidget(_Text(title, "dashboardSection", False), 1)
+        self.prev_btn = QPushButton("‹")
+        self.next_btn = QPushButton("›")
+        for button, label in ((self.prev_btn, "Предыдущие моды"), (self.next_btn, "Следующие моды")):
+            button.setObjectName("dashboardRailArrow")
+            button.setAccessibleName(label + ": " + title)
+            button.setToolTip(label)
+            button.setFixedSize(32, 30)
+            head.addWidget(button)
+        self.prev_btn.clicked.connect(lambda: self._scroll_by(-1))
+        self.next_btn.clicked.connect(lambda: self._scroll_by(1))
+        self.catalog_btn = QPushButton("Весь каталог →")
+        self.catalog_btn.setObjectName("dashboardRailLink")
+        self.catalog_btn.clicked.connect(self.catalog_requested.emit)
+        head.addWidget(self.catalog_btn)
+        root.addLayout(head)
+        detail = QHBoxLayout()
+        detail.setSpacing(10)
+        detail.addWidget(_Text(description, "dashboardStatus"), 2)
         self.status = _Text("Получаем каталог…", "dashboardStatus")
-        root.addWidget(self.status)
+        self.status.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        detail.addWidget(self.status, 3)
+        root.addLayout(detail)
+        self.rail = _Rail()
+        self.rail.setObjectName("dashboardRail")
+        self.rail.setWidgetResizable(False)
+        self.rail.setFrameShape(QFrame.Shape.NoFrame)
+        self.rail.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.rail.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.host = QWidget()
-        self.grid = QGridLayout(self.host)
+        self.grid = QHBoxLayout(self.host)
         self.grid.setContentsMargins(0, 0, 0, 0)
         self.grid.setSpacing(10)
-        root.addWidget(self.host)
+        self.grid.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop)
+        self.rail.setWidget(self.host)
+        bar = self.rail.horizontalScrollBar()
+        bar.valueChanged.connect(self._update_arrows)
+        bar.rangeChanged.connect(self._update_arrows)
+        self._layout_signature = None
+        root.addWidget(self.rail)
+        self._update_arrows()
 
     def clear_cards(self) -> None:
+        self._layout_signature = None
         while self.grid.count():
             self.grid.takeAt(0)
         for card in self.cards:
@@ -380,15 +552,46 @@ class _Section(QWidget):
             card.deleteLater()
         self.cards.clear()
 
-    def layout_cards(self, cols: int) -> None:
+    def layout_cards(self, width: int) -> None:
+        signature = (width, tuple(id(card) for card in self.cards))
+        if signature == self._layout_signature:
+            self._update_arrows()
+            return
+        self._layout_signature = signature
+        old_offset = self.rail.horizontalScrollBar().value()
+        self._cols = max(1, min(6, (width + 10) // 218))
+        self._card_width = max(164, (width - (self._cols - 1) * 10) // self._cols)
+        # Полка всегда остаётся в один ряд, независимо от ширины окна.
         while self.grid.count():
             self.grid.takeAt(0)
-        for col in range(max(self._cols, cols)):
-            self.grid.setColumnStretch(col, 1 if col < cols else 0)
-        self._cols = cols
-        for i, card in enumerate(self.cards):
-            self.grid.addWidget(card, i // cols, i % cols)
-        self.host.setVisible(bool(self.cards))
+        for card in self.cards:
+            card.set_card_width(self._card_width)
+            self.grid.addWidget(card, 0, Qt.AlignmentFlag.AlignTop)
+            card.show()
+        total_width = sum(card.width() for card in self.cards) + max(0, len(self.cards) - 1) * 10
+        height = max((card.height() for card in self.cards), default=0)
+        self.host.setFixedSize(total_width, height)
+        overflow = total_width > width
+        self.rail.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOn if overflow
+                                               else Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.rail.setFixedHeight(height + (self.rail.horizontalScrollBar().sizeHint().height() + 3 if overflow else 0))
+        self.rail.setVisible(bool(self.cards))
+        bar = self.rail.horizontalScrollBar()
+        bar.setValue(min(old_offset, bar.maximum()))
+        self._update_arrows()
+
+    def _scroll_by(self, direction: int) -> None:
+        bar = self.rail.horizontalScrollBar()
+        target = max(0, min(bar.maximum(), bar.value() + direction * (self._card_width + 10) * max(1, self._cols - 1)))
+        # Immediate movement avoids a race with responsive layout during resize.
+        bar.setValue(target)
+
+    def _update_arrows(self, *_args) -> None:
+        if not hasattr(self, "rail"):
+            return
+        bar = self.rail.horizontalScrollBar()
+        self.prev_btn.setEnabled(bool(self.cards) and bar.value() > bar.minimum())
+        self.next_btn.setEnabled(bool(self.cards) and bar.value() < bar.maximum())
 
 
 class DashboardPage(QWidget):
@@ -456,16 +659,16 @@ class DashboardPage(QWidget):
         self._scroll.viewport().installEventFilter(self)
         self._content = QWidget()
         self._body = QVBoxLayout(self._content)
-        self._body.setContentsMargins(20, 16, 20, 18)
-        self._body.setSpacing(14)
+        self._body.setContentsMargins(22, 14, 22, 18)
+        self._body.setSpacing(15)
         self._scroll.setWidget(self._content)
         root.addWidget(self._scroll)
 
         title_row = QHBoxLayout()
         titles = QVBoxLayout()
         titles.setSpacing(4)
-        titles.addWidget(_Text("ГЛАВНАЯ", "dashboardTitle"))
-        titles.addWidget(_Text("DEADLOCKRU / ЦЕНТР МОДОВ", "dashboardOverline"))
+        titles.addWidget(_Text("ГЛАВНАЯ", "dashboardTitle", False))
+        titles.addWidget(_Text("DEADLOCKRU  /  МОДЫ И СБОРКИ", "dashboardOverline", False))
         title_row.addLayout(titles, 1)
         self._refresh_btn = QPushButton("Обновить")
         self._refresh_btn.clicked.connect(self.refresh)
@@ -475,6 +678,10 @@ class DashboardPage(QWidget):
         catalog.clicked.connect(self.catalog_requested.emit)
         title_row.addWidget(catalog)
         self._body.addLayout(title_row)
+        self._featured = _Featured()
+        self._featured.install_requested.connect(self.install_requested.emit)
+        self._featured.catalog_requested.connect(self.catalog_requested.emit)
+        self._body.addWidget(self._featured)
 
         self._stats_host = QWidget()
         self._stats_grid = QGridLayout(self._stats_host)
@@ -491,20 +698,18 @@ class DashboardPage(QWidget):
         for label, signal in [("Профили сборок", self.profiles_requested),
                               ("Обновления модов", self.updates_requested),
                               ("Диагностика VPK", self.diagnostics_requested)]:
-            button = QPushButton(label)
+            button = QPushButton(label + "  →")
+            button.setObjectName("dashboardQuick")
             button.clicked.connect(signal.emit)
             quick.addWidget(button)
         self._body.addLayout(quick)
 
-        self._featured = _Featured()
-        self._featured.install_requested.connect(self.install_requested.emit)
-        self._featured.catalog_requested.connect(self.catalog_requested.emit)
-        self._body.addWidget(self._featured)
         self._sections = {
-            "popular": _Section("ПОПУЛЯРНЫЕ МОДЫ", "GameBanana · по количеству лайков за всё время"),
-            "new": _Section("НОВЫЕ МОДЫ", "GameBanana · последние добавленные в каталог"),
+            "popular": _Section("Популярное", "GameBanana · больше всего лайков"),
+            "new": _Section("Новинки", "GameBanana · последние добавленные"),
         }
         for section in self._sections.values():
+            section.catalog_requested.connect(self.catalog_requested.emit)
             self._body.addWidget(section)
         self._body.addStretch(1)
 
@@ -703,7 +908,7 @@ class DashboardPage(QWidget):
     def _layout_sections(self) -> None:
         if not hasattr(self, "_scroll"):
             return
-        width = self._scroll.viewport().width() - 40
+        width = max(1, self._scroll.viewport().width() - 44)
         stat_cols = 4 if width >= 700 else 2
         for col in range(max(self._stats_cols, stat_cols)):
             self._stats_grid.setColumnStretch(col, 1 if col < stat_cols else 0)
@@ -712,11 +917,9 @@ class DashboardPage(QWidget):
             self._stats_grid.takeAt(0)
         for i, widget in enumerate(self._stats):
             self._stats_grid.addWidget(widget, i // stat_cols, i % stat_cols)
-        self._featured.body.setDirection(QBoxLayout.Direction.LeftToRight if width >= 690
-                                         else QBoxLayout.Direction.TopToBottom)
-        cols = 3 if width >= 735 else 2 if width >= 440 else 1
+        self._featured.set_compact(width < 690)
         for section in self._sections.values():
-            section.layout_cards(cols)
+            section.layout_cards(width)
 
     def eventFilter(self, obj, event):  # noqa: N802 (Qt API)
         if hasattr(self, "_scroll") and obj is self._scroll.viewport() and event.type() == QEvent.Type.Resize:
@@ -819,26 +1022,54 @@ class DashboardPage(QWidget):
 
 
 def _style() -> str:
-    """Локальные стили: та же палитра и типографика, не менять другие страницы."""
+    """Локальная тема витрины: тёмная графитово-зелёная база и тёплое золото."""
     return f'''
 QWidget#dashboardPage {{ background: {BG}; }}
 QLabel#dashboardTitle {{ font-family: "Unbounded", "Golos Text", sans-serif;
-    font-weight: 700; font-size: 23px; color: {ACCENT_PALE}; }}
-QLabel#dashboardOverline {{ font-size: 11px; font-weight: 600; color: {ACCENT_LIGHT}; letter-spacing: 1px; }}
+    font-weight: 700; font-size: 20px; color: {TEXT}; }}
+QLabel#dashboardOverline {{ font-size: 10px; font-weight: 600; color: {ACCENT_LIGHT}; letter-spacing: 1px; }}
 QLabel#dashboardDim {{ font-size: 12px; color: {DIM}; }}
-QLabel#dashboardStatTitle {{ font-size: 12px; font-weight: 600; color: {DIM}; }}
-QLabel#dashboardValue {{ font-size: 26px; font-weight: 700; color: {ACCENT_PALE}; }}
-QFrame#dashboardStat {{ background: {CARD}; border: 1px solid {BORDER}; border-radius: 10px; }}
-QFrame#dashboardFeatured {{ background: qlineargradient(x1:0, y1:0, x2:1, y2:1,
-    stop:0 {CARD_A}, stop:0.6 {CARD}, stop:1 {SIDEBAR});
-    border: 1px solid {ACCENT_DARK}; border-radius: 13px; }}
-QLabel#dashboardFeaturedName {{ font-size: 21px; font-weight: 700; color: {TEXT}; }}
-QLabel#dashboardSection {{ font-family: "Unbounded", "Golos Text", sans-serif;
-    color: {ACCENT_PALE}; font-size: 16px; font-weight: 600; }}
+QLabel#dashboardStatTitle {{ font-size: 13px; font-weight: 600; color: {TEXT}; }}
+QLabel#dashboardValue {{ font-size: 27px; font-weight: 700; color: {ACCENT_PALE}; }}
+QFrame#dashboardStat {{ background: qlineargradient(x1:0, y1:0, x2:1, y2:0,
+    stop:0 {CARD_A}, stop:1 {CARD}); border: 1px solid {BORDER}; border-radius: 9px; }}
+QFrame#dashboardFeatured {{ background: transparent; border: 0; }}
+QLabel#dashboardHeroKicker {{ color: {ACCENT_PALE}; font-size: 12px; font-weight: 600; letter-spacing: 1px; }}
+QLabel#dashboardFeaturedName {{ font-size: 30px; font-weight: 700; color: {TEXT}; }}
+QLabel#dashboardHeroMeta {{ color: {DIM}; font-size: 14px; }}
+QLabel#dashboardHeroMetrics {{ color: {ACCENT_LIGHT}; font-size: 15px; font-weight: 600; }}
+QPushButton#dashboardHeroAction {{ background: qlineargradient(x1:0,y1:0,x2:1,y2:0,
+    stop:0 {ACCENT_LIGHT}, stop:1 {ACCENT_DARK}); color: {BG}; border: 1px solid {ACCENT_LIGHT};
+    padding: 11px 15px; border-radius: 8px; font-size: 15px; font-weight: 700; }}
+QPushButton#dashboardHeroAction:hover, QPushButton#dashboardHeroAction:focus {{ background: {ACCENT_PALE}; }}
+QPushButton#dashboardHeroAction:disabled {{ background: {CARD}; color: {DIM}; border-color: {BORDER}; }}
+QPushButton#dashboardHeroCatalog {{ background: rgba(15, 20, 17, 0.68); border: 1px solid {ACCENT_DARK};
+    border-radius: 8px; color: {ACCENT_PALE}; padding: 11px 10px; font-size: 13px; }}
+QPushButton#dashboardHeroCatalog:hover, QPushButton#dashboardHeroCatalog:focus {{ border-color: {ACCENT_PALE}; }}
+QPushButton#dashboardQuick {{ color: {DIM}; background: {CARD}; border: 1px solid {BORDER};
+    padding: 6px 12px; font-size: 12px; border-radius: 7px; }}
+QPushButton#dashboardQuick:hover, QPushButton#dashboardQuick:focus {{ color: {ACCENT_PALE}; border-color: {ACCENT_DARK}; }}
+QLabel#dashboardSection {{ font-size: 21px; font-weight: 700; color: {TEXT}; }}
 QLabel#dashboardStatus {{ color: {DIM}; font-size: 11px; }}
+QPushButton#dashboardRailArrow {{ background: {CARD}; border: 1px solid {BORDER}; border-radius: 7px;
+    color: {ACCENT_PALE}; font-size: 22px; font-weight: 700; padding: 0px; }}
+QPushButton#dashboardRailArrow:hover, QPushButton#dashboardRailArrow:focus {{ border-color: {ACCENT}; }}
+QPushButton#dashboardRailArrow:disabled {{ color: {BORDER}; background: {SIDEBAR}; }}
+QPushButton#dashboardRailLink {{ color: {ACCENT_LIGHT}; border: 1px solid transparent;
+    padding: 6px 8px; background: transparent; font-size: 12px; }}
+QPushButton#dashboardRailLink:hover, QPushButton#dashboardRailLink:focus {{ color: {ACCENT_PALE}; border-color: {ACCENT_DARK}; }}
+QScrollArea#dashboardRail {{ background: transparent; border: 0; }}
+QScrollArea#dashboardRail QScrollBar:horizontal {{ height: 7px; background: {SIDEBAR}; border-radius: 3px; margin: 0; }}
+QScrollArea#dashboardRail QScrollBar::handle:horizontal {{ background: {BORDER}; border-radius: 3px; min-width: 22px; }}
+QScrollArea#dashboardRail QScrollBar::handle:horizontal:hover {{ background: {ACCENT_DARK}; }}
+QScrollArea#dashboardRail QScrollBar::add-line:horizontal, QScrollArea#dashboardRail QScrollBar::sub-line:horizontal {{ width: 0; }}
 QFrame#dashboardCard {{ background: qlineargradient(x1:0, y1:0, x2:1, y2:1,
     stop:0 {CARD_A}, stop:1 {SIDEBAR}); border-radius: 10px; border: 1px solid {BORDER}; }}
-QFrame#dashboardCard:hover {{ border-color: {ACCENT}; }}
+QFrame#dashboardCard:hover {{ border-color: {ACCENT_DARK}; }}
 QLabel#dashboardCardName {{ font-size: 14px; font-weight: 600; color: {TEXT}; }}
 QLabel#dashboardMetric {{ font-size: 12px; color: {ACCENT_LIGHT}; }}
+QPushButton#dashboardCardAction {{ background: {CARD}; color: {ACCENT_LIGHT}; border: 1px solid {ACCENT_DARK};
+    border-radius: 6px; padding: 5px 8px; font-size: 11px; font-weight: 600; }}
+QPushButton#dashboardCardAction:hover, QPushButton#dashboardCardAction:focus {{ color: {ACCENT_PALE}; border-color: {ACCENT_PALE}; }}
+QPushButton#dashboardCardAction:disabled {{ color: {DIM}; border-color: {BORDER}; }}
 '''

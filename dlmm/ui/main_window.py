@@ -5,8 +5,9 @@ from __future__ import annotations
 import logging
 from pathlib import Path
 
-from PyQt6.QtCore import QPointF, QRectF, Qt, QTimer
+from PyQt6.QtCore import QByteArray, QPointF, QRectF, QSize, Qt, QTimer
 from PyQt6.QtGui import QColor, QIcon, QPainter, QPen, QPixmap
+from PyQt6.QtSvg import QSvgRenderer
 from PyQt6.QtWidgets import (
     QApplication,
     QFrame,
@@ -42,7 +43,7 @@ from dlmm.ui.diagnostics_page import DiagnosticsPage
 from dlmm.ui.installed_page import InstalledPage
 from dlmm.ui.mods_page import ModsPage
 from dlmm.ui.settings_page import SettingsPage
-from dlmm.ui.theme import ACCENT, gold_glow
+from dlmm.ui.theme import ACCENT, DIM, ON_ACCENT
 from dlmm.ui.update_banner import UpdateBanner
 from dlmm.ui.workers import ApiWorker, GameSessionWatcher
 
@@ -82,6 +83,33 @@ def _default_logo(size: int = 44) -> QPixmap:
     finally:
         painter.end()
     return pixmap
+
+
+def _line_icon(name: str, dark: bool = False) -> QIcon:
+    # Собственные нейтральные контурные символы, одинаково читаемые на Windows/Linux.
+    shapes = {
+        "home": '<path d="M3 11 12 3l9 8v9h-6v-6H9v6H3z"/>',
+        "store": '<circle cx="10.5" cy="10.5" r="6.5"/><path d="m16 16 5 5"/>',
+        "box": '<path d="m3 7 9-5 9 5v10l-9 5-9-5zM3 7l9 5 9-5M12 12v10"/>',
+        "layers": '<path d="m3 7 9-5 9 5-9 5zM3 12l9 5 9-5M3 17l9 5 9-5"/>',
+        "refresh": '<path d="M20 8a8 8 0 0 0-13-3L3 9m0-5v5h5m-4 7a8 8 0 0 0 13 3l4-4m0 5v-5h-5"/>',
+        "shield": '<path d="m12 2 9 4v6c0 5-4 8-9 10-5-2-9-5-9-10V6zM8 12l3 3 5-6"/>',
+        "settings": '<circle cx="12" cy="12" r="3"/><path d="M12 2v3m0 14v3M2 12h3m14 0h3M5 5l2 2m10 10 2 2M5 19l2-2M17 7l2-2"/><circle cx="12" cy="12" r="8"/>',
+        "menu": '<path d="M4 5h16M4 12h16M4 19h16"/>',
+        "play": '<circle cx="12" cy="12" r="9"/><path d="m10 8 6 4-6 4z"/>',
+    }
+    icon = QIcon()
+    for active, colour in ((False, ON_ACCENT if dark else DIM), (True, ON_ACCENT)):
+        svg = f'<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24"><g stroke="{colour}" stroke-width="1.7" fill="none" stroke-linecap="round" stroke-linejoin="round">{shapes[name]}</g></svg>'
+        renderer = QSvgRenderer(QByteArray(svg.encode("utf-8")))
+        pix = QPixmap(48, 48)
+        pix.fill(Qt.GlobalColor.transparent)
+        painter = QPainter(pix)
+        renderer.render(painter)
+        painter.end()
+        pix.setDevicePixelRatio(2)
+        icon.addPixmap(pix, QIcon.Mode.Normal, QIcon.State.On if active else QIcon.State.Off)
+    return icon
 
 
 class MainWindow(QMainWindow):
@@ -166,6 +194,7 @@ class MainWindow(QMainWindow):
         content_layout.setSpacing(0)
         self._update_banner = UpdateBanner()
         self._update_banner.install_ready.connect(self._install_update)
+        content_layout.addWidget(self._build_launch_toolbar())
         content_layout.addWidget(self._update_banner)
         content_layout.addWidget(self._stack, 1)
         # Панель загрузок внизу окна (как в Steam): видна, пока идёт
@@ -275,125 +304,178 @@ class MainWindow(QMainWindow):
     # ------------------------------------------------------------ сайдбар
     def _build_sidebar(self) -> QWidget:
         sidebar = QWidget()
+        self._sidebar = sidebar
+        self._sidebar_collapsed = False
         sidebar.setObjectName("sidebar")
-        # Иначе QSS-фон (радиальная золотая подсветка сверху) не рисуется
         sidebar.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
-        sidebar.setFixedWidth(250)
+        sidebar.setFixedWidth(218)
         root = QVBoxLayout(sidebar)
-        root.setContentsMargins(16, 18, 16, 14)
-        root.setSpacing(6)
+        root.setContentsMargins(12, 16, 12, 12)
+        root.setSpacing(8)
+        self._sidebar_root = root
 
         logo_row = QHBoxLayout()
+        logo_row.setSpacing(9)
         logo = QLabel()
         pixmap_path = asset("logo.png")
         if pixmap_path.exists():
             pixmap = QPixmap(str(pixmap_path)).scaled(
-                44, 44,
-                Qt.AspectRatioMode.KeepAspectRatio,
+                36, 36, Qt.AspectRatioMode.KeepAspectRatio,
                 Qt.TransformationMode.SmoothTransformation,
             )
             logo.setPixmap(pixmap)
-            gold_glow(logo, blur=16, opacity=60)
         else:
-            logo.setPixmap(_default_logo())
-            gold_glow(logo, blur=16, opacity=60)
+            logo.setPixmap(_default_logo(36))
+        logo.setFixedSize(38, 40)
+        logo.setAlignment(Qt.AlignmentFlag.AlignCenter)
         logo_row.addWidget(logo)
-        titles = QVBoxLayout()
-        title = QLabel("DEADLOCK")
-        title.setObjectName("logoTitle")
-        gold_glow(title, blur=24, opacity=70)
-        subtitle = QLabel("RU · MOD MANAGER")
-        subtitle.setStyleSheet("letter-spacing: 1.5px;")
-        subtitle.setObjectName("logoSub")
+        self._sidebar_titles = QWidget()
+        titles = QVBoxLayout(self._sidebar_titles)
+        titles.setContentsMargins(0, 0, 0, 0)
+        titles.setSpacing(2)
+        title = QLabel("DEADLOCK//RU")
+        title.setObjectName("launcherBrand")
+        subtitle = QLabel("MOD MANAGER")
+        subtitle.setObjectName("launcherBrandSub")
         titles.addWidget(title)
         titles.addWidget(subtitle)
-        logo_row.addLayout(titles)
+        logo_row.addWidget(self._sidebar_titles, 1)
         root.addLayout(logo_row)
-        root.addSpacing(10)
+        root.addSpacing(8)
 
         nav_scroll = QScrollArea()
         nav_scroll.setWidgetResizable(True)
         nav_scroll.setFrameShape(QFrame.Shape.NoFrame)
         nav_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        nav_scroll.setStyleSheet("QScrollArea { background: transparent; border: 0; } QWidget#navContent { background: transparent; } QPushButton#nav { padding: 5px 12px; font-size: 13px; }")
+        nav_scroll.setStyleSheet("QScrollArea { background: transparent; border: 0; } QWidget#navContent { background: transparent; }")
         nav_host = QWidget()
         nav_host.setObjectName("navContent")
         nav_layout = QVBoxLayout(nav_host)
         nav_layout.setContentsMargins(0, 0, 0, 0)
-        nav_layout.setSpacing(2)
+        nav_layout.setSpacing(4)
         self._nav_buttons: list[QPushButton] = []
         self._nav_indices: list[int] = []
-        for caption, index in (
-            ("Главная", 3),
-            ("Каталог модов", 0),
-            ("Мои моды", 1),
-            ("Профили сборок", 4),
-            ("Обновления модов", 5),
-            ("Диагностика", 6),
-            ("Настройки", 2),
-        ):
-            btn = QPushButton(caption)
-            btn.setObjectName("nav")
-            btn.setCheckable(True)
-            btn.setCursor(Qt.CursorShape.PointingHandCursor)
-            btn.clicked.connect(lambda _=False, i=index: self._switch_page(i))
-            self._nav_buttons.append(btn)
-            self._nav_indices.append(index)
-            if index == 5:
-                self._mod_updates_nav = btn
-            nav_layout.addWidget(btn)
+        self._nav_group_labels = []
+        groups = (
+            ("ОБЗОР", (("Главная", 3, "home"), ("Каталог модов", 0, "store"))),
+            ("КОЛЛЕКЦИЯ", (("Мои моды", 1, "box"), ("Профили сборок", 4, "layers"),
+                            ("Обновления модов", 5, "refresh"))),
+            ("ИНСТРУМЕНТЫ", (("Диагностика", 6, "shield"), ("Настройки", 2, "settings"))),
+        )
+        for group, links in groups:
+            heading = QLabel(group)
+            heading.setObjectName("navGroup")
+            self._nav_group_labels.append(heading)
+            nav_layout.addWidget(heading)
+            for caption, index, icon in links:
+                btn = QPushButton(caption)
+                btn.setProperty("fullLabel", caption)
+                btn.setToolTip(caption)
+                btn.setAccessibleName(caption)
+                btn.setObjectName("nav")
+                btn.setIcon(_line_icon(icon))
+                btn.setIconSize(QSize(19, 19))
+                btn.setCheckable(True)
+                btn.setCursor(Qt.CursorShape.PointingHandCursor)
+                btn.clicked.connect(lambda _=False, i=index: self._switch_page(i))
+                self._nav_buttons.append(btn)
+                self._nav_indices.append(index)
+                if index == 5:
+                    self._mod_updates_nav = btn
+                nav_layout.addWidget(btn)
+            nav_layout.addSpacing(7)
         nav_layout.addStretch(1)
         nav_scroll.setWidget(nav_host)
-        nav_scroll.setMinimumHeight(100)
+        nav_scroll.setMinimumHeight(80)
         root.addWidget(nav_scroll, 1)
-        root.addSpacing(5)
 
-        launch_panel = QFrame()
-        launch_panel.setObjectName("panel")
-        launch_layout = QVBoxLayout(launch_panel)
-        launch_layout.setContentsMargins(10, 12, 10, 10)
-        launch_layout.setSpacing(8)
-        launch_title = QLabel("ЗАПУСК ИГРЫ")
-        launch_title.setObjectName("accent")
-        launch_layout.addWidget(launch_title)
+        self._sidebar_footer = QWidget()
+        footer = QVBoxLayout(self._sidebar_footer)
+        footer.setContentsMargins(0, 0, 0, 0)
+        footer.setSpacing(5)
+        repair_btn = QPushButton("Починить моды")
+        self._sidebar_repair_btn = repair_btn
+        repair_btn.setAccessibleName("Починить моды")
+        repair_btn.setIcon(_line_icon("shield"))
+        repair_btn.setIconSize(QSize(17, 17))
+        repair_btn.setObjectName("launcherUtility")
+        repair_btn.setToolTip("Проверить папку, подключение модов и файлы VPK. Не переустанавливает игру.")
+        repair_btn.clicked.connect(self.repair_mods)
+        footer.addWidget(repair_btn)
+        version = QLabel(f'<a href="https://deadlockru.ru/" style="color: {ACCENT}; text-decoration: none;">deadlockru.ru</a> · v{__version__}')
+        self._sidebar_version = version
+        version.setOpenExternalLinks(True)
+        version.setObjectName("launcherVersion")
+        version.setAlignment(Qt.AlignmentFlag.AlignHCenter)
+        footer.addWidget(version)
+        root.addWidget(self._sidebar_footer)
+        self._collapse_btn = QPushButton("Свернуть меню")
+        self._collapse_btn.setIcon(_line_icon("menu"))
+        self._collapse_btn.setIconSize(QSize(18, 18))
+        self._collapse_btn.setObjectName("launcherUtility")
+        self._collapse_btn.setToolTip("Свернуть меню")
+        self._collapse_btn.setAccessibleName("Свернуть меню")
+        self._collapse_btn.clicked.connect(self._toggle_sidebar)
+        root.addWidget(self._collapse_btn)
+        return sidebar
+
+    def _toggle_sidebar(self) -> None:
+        self._sidebar_collapsed = not self._sidebar_collapsed
+        collapsed = self._sidebar_collapsed
+        self._sidebar.setFixedWidth(66 if collapsed else 218)
+        self._sidebar_root.setContentsMargins(9 if collapsed else 12, 16, 9 if collapsed else 12, 12)
+        self._sidebar_titles.setVisible(not collapsed)
+        self._sidebar_version.setVisible(not collapsed)
+        self._sidebar_repair_btn.setText("" if collapsed else "Починить моды")
+        for label in self._nav_group_labels:
+            label.setVisible(not collapsed)
+        for btn in self._nav_buttons:
+            btn.setText("" if collapsed else str(btn.property("fullLabel")))
+            btn.setProperty("collapsed", collapsed)
+            btn.style().unpolish(btn)
+            btn.style().polish(btn)
+        self._collapse_btn.setText("" if collapsed else "Свернуть меню")
+        self._collapse_btn.setToolTip("Развернуть меню" if collapsed else "Свернуть меню")
+        self._collapse_btn.setAccessibleName(self._collapse_btn.toolTip())
+
+    def _build_launch_toolbar(self) -> QWidget:
+        toolbar = QFrame()
+        toolbar.setObjectName("launchToolbar")
+        row = QHBoxLayout(toolbar)
+        row.setContentsMargins(18, 9, 18, 9)
+        row.setSpacing(10)
+        state = QVBoxLayout()
+        state.setSpacing(2)
+        title = QLabel("DEADLOCK  /  STEAM")
+        title.setObjectName("launchKicker")
+        state.addWidget(title)
         self._game_mode_label = QLabel("Проверяем папку игры…")
-        self._game_mode_label.setObjectName("dim")
+        self._game_mode_label.setObjectName("launchStatus")
         self._game_mode_label.setWordWrap(True)
-        launch_layout.addWidget(self._game_mode_label)
-        play_btn = QPushButton("Играть с модами")
-        play_btn.setObjectName("primary")
-        play_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        play_btn.clicked.connect(self.play_with_mods)
-        launch_layout.addWidget(play_btn)
-
-        vanilla_btn = QPushButton("Играть без модов")
-        vanilla_btn.setObjectName("navBig")
-        vanilla_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        vanilla_btn.setToolTip("Моды не удаляются. После закрытия игры они вернутся автоматически.")
-        vanilla_btn.clicked.connect(self.play_vanilla)
-        launch_layout.addWidget(vanilla_btn)
-        note = QLabel("Моды вернутся после выхода.")
-        note.setWordWrap(True)
-        note.setObjectName("dim")
-        launch_layout.addWidget(note)
+        state.addWidget(self._game_mode_label)
+        row.addLayout(state, 1)
         self._restore_btn = QPushButton("Восстановить моды")
+        self._restore_btn.setObjectName("gold")
         self._restore_btn.setToolTip("Возвращает временно убранные моды, если игра уже закрыта.")
         self._restore_btn.clicked.connect(self.restore_mods_now)
         self._restore_btn.hide()
-        launch_layout.addWidget(self._restore_btn)
-        repair_btn = QPushButton("Починить моды")
-        repair_btn.setObjectName("gold")
-        repair_btn.setToolTip("Проверить папку, подключение модов и файлы VPK. Не переустанавливает игру.")
-        repair_btn.clicked.connect(self.repair_mods)
-        launch_layout.addWidget(repair_btn)
-        root.addWidget(launch_panel)
-
-        version = QLabel(f'<a href="https://deadlockru.ru/" style="color: {ACCENT}; text-decoration: none;">deadlockru.ru</a> · v{__version__}')
-        version.setOpenExternalLinks(True)
-        version.setObjectName("dim")
-        version.setAlignment(Qt.AlignmentFlag.AlignHCenter)
-        root.addWidget(version)
-        return sidebar
+        row.addWidget(self._restore_btn)
+        vanilla_btn = QPushButton("Играть без модов")
+        vanilla_btn.setObjectName("launchSecondary")
+        vanilla_btn.setIcon(_line_icon("play"))
+        vanilla_btn.setIconSize(QSize(16, 16))
+        vanilla_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        vanilla_btn.setToolTip("Моды не удаляются. После закрытия игры они вернутся автоматически.")
+        vanilla_btn.clicked.connect(self.play_vanilla)
+        row.addWidget(vanilla_btn)
+        play_btn = QPushButton("Играть с модами")
+        play_btn.setObjectName("primary")
+        play_btn.setIcon(_line_icon("play", dark=True))
+        play_btn.setIconSize(QSize(16, 16))
+        play_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        play_btn.clicked.connect(self.play_with_mods)
+        row.addWidget(play_btn)
+        return toolbar
 
     def _switch_page(self, index: int) -> None:
         self._stack.setCurrentIndex(index)
@@ -422,7 +504,9 @@ class MainWindow(QMainWindow):
     def _on_mod_update_stats(self, count) -> None:
         self._mod_updates_count = count if isinstance(count, int) and count >= 0 else None
         suffix = f"  ·  {count}" if self._mod_updates_count else ""
-        self._mod_updates_nav.setText("Обновления модов" + suffix)
+        self._mod_updates_nav.setProperty("fullLabel", "Обновления модов" + suffix)
+        self._mod_updates_nav.setToolTip("Обновления модов" + suffix)
+        self._mod_updates_nav.setText("" if self._sidebar_collapsed else "Обновления модов" + suffix)
         self._refresh_dashboard_stats()
 
     def _check_mod_updates_if_installed(self) -> None:

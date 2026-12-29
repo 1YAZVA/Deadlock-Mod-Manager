@@ -209,12 +209,41 @@ class DashboardTests(unittest.TestCase):
                         points = ((0.12, 0.5, "#ee2222"), (0.88, 0.5, "#2222ee"),
                                   (0.5, 0.12, "#22cc22"), (0.5, 0.88, "#eeee22"))
                         for fx, fy, hex_color in points:
-                            pixel = img.pixelColor(round(target.left() + target.width() * fx),
-                                                   round(target.top() + target.height() * fy))
+                            dpr = img.devicePixelRatio()
+                            pixel = img.pixelColor(round((target.left() + target.width() * fx) * dpr),
+                                                   round((target.top() + target.height() * fy) * dpr))
                             expected = QColor(hex_color)
                             self.assertLess(max(abs(pixel.red() - expected.red()),
                                                 abs(pixel.green() - expected.green()),
                                                 abs(pixel.blue() - expected.blue())), 20)
+
+
+    def test_feature_first_horizontal_rails_and_catalog_navigation(self) -> None:
+        p = self.page
+        p.show()
+        self._wait()
+        # Витрина действительно стоит раньше статистики, полки не уходят в сетку.
+        widgets = [p._body.itemAt(i).widget() for i in range(p._body.count())]
+        self.assertLess(widgets.index(p._featured), widgets.index(p._stats_host))
+        p.resize(620, 760)
+        QTest.qWait(120)
+        section = p._sections["popular"]
+        self.assertGreater(section.rail.horizontalScrollBar().maximum(), 0)
+        self.assertEqual(len({card.geometry().top() for card in section.cards}), 1)
+        self.assertTrue(section.next_btn.isEnabled())
+        self.assertFalse(section.prev_btn.isEnabled())
+        section.next_btn.click()
+        QTest.qWait(260)
+        self.assertGreater(section.rail.horizontalScrollBar().value(), 0)
+        self.assertTrue(section.prev_btn.isEnabled())
+        section.prev_btn.click()
+        QTest.qWait(260)
+        self.assertEqual(section.rail.horizontalScrollBar().value(), 0)
+        opened = []
+        p.catalog_requested.connect(lambda: opened.append(True))
+        section.catalog_btn.click()
+        p._featured.catalog.click()
+        self.assertEqual(opened, [True, True])
 
 
 if __name__ == "__main__":

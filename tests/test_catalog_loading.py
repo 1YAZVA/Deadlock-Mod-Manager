@@ -113,3 +113,23 @@ class CatalogueLoadingTests(unittest.TestCase):
         self.assertEqual(self.page._search.text(), "Victor")
         self.assertEqual(self.client.search_mods.call_args_list[0], self.client.search_mods.call_args_list[1])
         self.assertFalse(self.page._catalog_state.isVisible())
+
+    def test_preview_keeps_whole_image_when_card_resizes(self):
+        from PyQt6.QtGui import QPixmap, QColor
+        from PyQt6.QtCore import Qt
+        from dlmm.ui.widgets import ModCard
+        card = ModCard(ModRecord(50, "Portrait"))
+        self.addCleanup(card.deleteLater)
+        for width, height in ((320, 640), (800, 200)):
+            source = QPixmap(width, height)
+            source.fill(QColor("#a08040"))
+            card.set_preview(source)
+            for card_width in (244, 390, 280):
+                card.set_card_width(card_width)
+                scaled = card.preview.pixmap()
+                bound = card.preview.size()
+                expected = source.scaled(bound, Qt.AspectRatioMode.KeepAspectRatio,
+                                         Qt.TransformationMode.SmoothTransformation)
+                self.assertEqual(scaled.size(), expected.size())
+                self.assertLessEqual(scaled.width(), bound.width())
+                self.assertLessEqual(scaled.height(), bound.height())

@@ -78,6 +78,30 @@ class InstalledRedesignTests(unittest.TestCase):
         self.assertFalse((self.addons / "pak01_dir.vpk.off").exists())
         self.assertTrue(self.page._cards[0].toggle.isChecked())
 
+    def test_compact_row_layout_and_empty_filter_reset(self) -> None:
+        self.page.resize(650, 700)
+        QTest.qWait(120)
+        self.assertEqual(self.page._layout_cols, 1)
+        card = self.page._cards[0]
+        self.assertGreaterEqual(card.preview.width(), 160)
+        self.assertAlmostEqual(card.preview.width() / card.preview.height(), 16 / 9, delta=0.1)
+        self.assertLess(card.height(), 165)
+        self.assertGreater(card.toggle.pos().x(), 0)
+        self.assertTrue(card.delete_btn.isVisible())
+        # Не отрисовываем пустой скролл под сообщением; есть явный сброс.
+        self.page._search.setText("нет такого мода")
+        QTest.qWait(30)
+        self.assertTrue(self.page._empty_label.isVisible())
+        self.assertFalse(self.page._scroll.isVisible())
+        self.assertTrue(self.page._reset_filters.isVisible())
+        QTest.mouseClick(self.page._reset_filters, Qt.MouseButton.LeftButton)
+        QTest.qWait(50)
+        self.assertTrue(self.page._scroll.isVisible())
+        self.assertEqual(self.page._shown_label.text(), "3 / 3")
+        self.assertEqual(self.page._grid.count(), 3)
+        self.assertEqual((self.addons / "pak01_dir.vpk").read_bytes(), b"mod-a")
+        self.assertEqual((self.addons / "pak02_dir.vpk.off").read_bytes(), b"mod-b")
+
     def test_responsive_grid_search_state_and_repair_signal(self) -> None:
         narrow = self.page._layout_cols
         self.assertLessEqual(narrow, 2)

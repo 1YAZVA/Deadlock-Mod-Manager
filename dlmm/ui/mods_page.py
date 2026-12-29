@@ -205,8 +205,8 @@ class ModsPage(QWidget):
         self._nam.setCache(cache)
 
         root = QVBoxLayout(self)
-        root.setContentsMargins(20, 16, 20, 12)
-        root.setSpacing(10)
+        root.setContentsMargins(16, 12, 16, 10)
+        root.setSpacing(7)
 
         # --- шапка
         head = QHBoxLayout()
@@ -250,11 +250,10 @@ class ModsPage(QWidget):
         filters = QFrame()
         filters.setObjectName("filterPanel")
         fl = QVBoxLayout(filters)
-        fl.setContentsMargins(14, 8, 14, 10)
-        fl.setSpacing(8)
+        fl.setContentsMargins(10, 7, 10, 8)
+        fl.setSpacing(5)
 
-        sort_row = QHBoxLayout()
-        sort_row.setSpacing(18)
+        sort_row = FlowLayout(h_spacing=6, v_spacing=4)
         for label, alias in MOD_SORTS:
             btn = QPushButton(label)
             btn.setObjectName("tab")
@@ -263,7 +262,6 @@ class ModsPage(QWidget):
             btn.clicked.connect(lambda _=False, a=alias: self._set_sort(a))
             self._sort_buttons[alias] = btn
             sort_row.addWidget(btn)
-        sort_row.addStretch(1)
         self._fav_btn = QPushButton("★ Избранное")
         self._fav_btn.setObjectName("chip")
         self._fav_btn.setCheckable(True)
@@ -281,7 +279,7 @@ class ModsPage(QWidget):
         sort_row.addWidget(self._reset_btn)
         fl.addLayout(sort_row)
 
-        category_flow = FlowLayout(h_spacing=8, v_spacing=8)
+        category_flow = FlowLayout(h_spacing=5, v_spacing=4)
         for label, _name, cat_id in MOD_CATEGORIES:
             btn = QPushButton(label)
             btn.setObjectName("chip")
@@ -308,7 +306,7 @@ class ModsPage(QWidget):
         self._hero_toggle.setToolTip("Открыть список героев и отфильтровать моды по персонажу")
         self._hero_toggle.setCursor(Qt.CursorShape.PointingHandCursor)
         self._hero_toggle.clicked.connect(self._toggle_heroes)
-        fl.addWidget(self._hero_toggle)
+        category_flow.addWidget(self._hero_toggle)
 
         self._hero_panel = QWidget()
         hero_panel_layout = QVBoxLayout(self._hero_panel)
@@ -332,9 +330,9 @@ class ModsPage(QWidget):
         self._hero_scroll.setHorizontalScrollBarPolicy(
             Qt.ScrollBarPolicy.ScrollBarAlwaysOff
         )
-        self._hero_scroll.setFixedHeight(184)
+        self._hero_scroll.setFixedHeight(158)
         self._hero_holder = QWidget()
-        self._hero_flow = FlowLayout(self._hero_holder, h_spacing=8, v_spacing=8)
+        self._hero_flow = FlowLayout(self._hero_holder, h_spacing=5, v_spacing=4)
         self._hero_scroll.setWidget(self._hero_holder)
         hero_panel_layout.addWidget(self._hero_scroll)
         self._hero_panel.hide()
@@ -346,7 +344,8 @@ class ModsPage(QWidget):
         self._catalog_state = QFrame()
         self._catalog_state.setObjectName("filterPanel")
         state_layout = QVBoxLayout(self._catalog_state)
-        state_layout.setContentsMargins(18, 12, 18, 12)
+        state_layout.setContentsMargins(12, 8, 12, 8)
+        state_layout.setSpacing(5)
         self._catalog_state_title = QLabel("Загружаем каталог модов…")
         self._catalog_state_title.setObjectName("h2")
         self._catalog_state_title.setAlignment(Qt.AlignmentFlag.AlignCenter)
@@ -374,7 +373,7 @@ class ModsPage(QWidget):
         self._grid_holder = QWidget()
         self._grid = QGridLayout(self._grid_holder)
         self._grid.setContentsMargins(0, 0, 0, 0)
-        self._grid.setSpacing(10)
+        self._grid.setSpacing(8)
         self._scroll = QScrollArea()
         self._scroll.setWidgetResizable(True)
         # Горизонтальная прокрутка не нужна: карточки всегда подгоняются

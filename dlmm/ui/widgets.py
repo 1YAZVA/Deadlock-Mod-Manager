@@ -129,22 +129,23 @@ class ModCard(QFrame):
 
     # Карточка подстраивается под ширину колонки (см. set_card_width), чтобы
     # плитки занимали всю ширину каталога, а обложки были крупнее.
-    CARD_W, CARD_H = 320, 430
-    PREVIEW_W, PREVIEW_H = 296, 178
-    PREVIEW_RATIO = 0.6
-    MIN_CARD_W = 280
-    MAX_CARD_W = 460
+    CARD_W, CARD_H = 280, 330
+    PREVIEW_W, PREVIEW_H = 264, 149
+    PREVIEW_RATIO = 9 / 16
+    MIN_CARD_W = 244
+    MAX_CARD_W = 390
 
     def __init__(self, record: ModRecord, installed: bool = False, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.record = record
         self._card_w = 0
+        self._preview_source = QPixmap()
         self.setObjectName("modCard")
         self.setToolTip("Двойной клик — открыть страницу мода на GameBanana")
 
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(12, 12, 12, 12)
-        layout.setSpacing(5)
+        layout.setContentsMargins(8, 8, 8, 8)
+        layout.setSpacing(4)
 
         self.preview = QLabel()
         self.preview.setObjectName("preview")
@@ -155,33 +156,43 @@ class ModCard(QFrame):
 
         # категория + версия
         top = QHBoxLayout()
-        top.setSpacing(6)
+        top.setSpacing(4)
         category = record.category or "Мод"
         self.badge_label = QLabel(category.upper())
         self.badge_label.setObjectName("badge")
         self.badge_label.setToolTip(category)
+        self.badge_label.setTextFormat(Qt.TextFormat.PlainText)
+        self.badge_label.setMaximumWidth(142)
+        self.badge_label.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Preferred)
         top.addWidget(self.badge_label)
         top.addStretch(1)
         self.favorite_btn = QPushButton("☆")
         self.favorite_btn.setObjectName("favStar")
         self.favorite_btn.setCheckable(True)
         self.favorite_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.favorite_btn.setFixedWidth(28)
+        self.favorite_btn.setFixedSize(24, 24)
         self.favorite_btn.setToolTip("Добавить в избранное")
         self.favorite_btn.toggled.connect(self._on_favorite_toggled)
-        top.addWidget(self.favorite_btn)
         if record.version:
             version = record.version
             version_label = QLabel(
                 version if version.lower().startswith("v") else f"v{version}"
             )
             version_label.setObjectName("dim")
+            version_label.setTextFormat(Qt.TextFormat.PlainText)
+            version_label.setToolTip(version)
+            version_label.setMaximumWidth(76)
             top.addWidget(version_label)
+        top.addWidget(self.favorite_btn)
         layout.addLayout(top)
 
         self.name_label = QLabel(record.name)
         self.name_label.setWordWrap(True)
-        self.name_label.setFixedHeight(40)
+        self.name_label.setTextFormat(Qt.TextFormat.PlainText)
+        self.name_label.setToolTip(record.name)
+        self.name_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+        self.name_label.setStyleSheet("font-weight: 700; font-size: 13px;")
+        self.name_label.setFixedHeight(36)
         self.name_label.setAlignment(
             Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop
         )
@@ -194,12 +205,19 @@ class ModCard(QFrame):
         )
         self.hero_label.setObjectName("dim")
         self.hero_label.setToolTip(record.subcategory)
-        layout.addWidget(self.hero_label)
+        self.hero_label.setTextFormat(Qt.TextFormat.PlainText)
+        self.hero_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
 
         self.author_label = QLabel(f"Автор: {record.author or '—'}")
         self.author_label.setObjectName("dim")
         self.author_label.setToolTip(record.author)
-        layout.addWidget(self.author_label)
+        self.author_label.setTextFormat(Qt.TextFormat.PlainText)
+        self.author_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        metadata = QHBoxLayout()
+        metadata.setSpacing(8)
+        metadata.addWidget(self.hero_label, 1)
+        metadata.addWidget(self.author_label, 1)
+        layout.addLayout(metadata)
 
         stats = (
             f"Лайки: {human_count(record.likes)}"
@@ -207,6 +225,9 @@ class ModCard(QFrame):
         )
         self.stats_label = QLabel(stats)
         self.stats_label.setObjectName("dim")
+        self.stats_label.setStyleSheet("font-size: 11px;")
+        self.stats_label.setToolTip(stats)
+        self.stats_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         layout.addWidget(self.stats_label)
 
         date = record.date_modified or record.date_added
@@ -223,6 +244,8 @@ class ModCard(QFrame):
             self.date_label = QLabel(f"{label} {time.strftime('%d.%m.%Y', time.localtime(date))}" if date else "Дата неизвестна")
             self.date_label.setObjectName("dim")
             self.date_label.setToolTip("Дата по данным GameBanana. Не подтверждает совместимость с патчем игры.")
+        self.date_label.setStyleSheet("font-size: 11px;")
+        self.date_label.setWordWrap(True)
         layout.addWidget(self.date_label)
 
         layout.addStretch(1)
@@ -264,7 +287,7 @@ class ModCard(QFrame):
         progress_stack.addWidget(self.download_label)
         progress_stack.setCurrentWidget(self.download_label)
         self._action_stack.addWidget(self._progress_panel)
-        self._action_stack.setMinimumHeight(36)
+        self._action_stack.setMinimumHeight(32)
         layout.addWidget(self._action_stack)
 
         self.set_card_width(self.CARD_W)
@@ -278,9 +301,10 @@ class ModCard(QFrame):
             return
         self._card_w = width
         self.setFixedWidth(width)
-        preview_w = width - 24
-        preview_h = max(120, int(round(preview_w * self.PREVIEW_RATIO)))
+        preview_w = width - 16
+        preview_h = max(108, int(round(preview_w * self.PREVIEW_RATIO)))
         self.preview.setFixedSize(preview_w, preview_h)
+        self._render_preview()
 
     # ------------------------------------------------------------- состояние
     def set_favorite(self, favorite: bool) -> None:
@@ -395,18 +419,19 @@ class ModCard(QFrame):
         return self._installed
 
     def set_preview(self, pixmap: QPixmap) -> None:
-        """Превью «обложкой» (обрезка по центру)."""
-        target = self.preview.size()
-        scaled = pixmap.scaled(
-            target,
-            Qt.AspectRatioMode.KeepAspectRatioByExpanding,
+        """Храним исходник для повторного масштабирования, не обрезая обложку."""
+        if not pixmap.isNull():
+            self._preview_source = QPixmap(pixmap)
+            self._render_preview()
+
+    def _render_preview(self) -> None:
+        if self._preview_source.isNull():
+            return
+        self.preview.setPixmap(self._preview_source.scaled(
+            self.preview.size(),
+            Qt.AspectRatioMode.KeepAspectRatio,
             Qt.TransformationMode.SmoothTransformation,
-        )
-        if scaled.width() > target.width() or scaled.height() > target.height():
-            x = max(0, (scaled.width() - target.width()) // 2)
-            y = max(0, (scaled.height() - target.height()) // 2)
-            scaled = scaled.copy(x, y, target.width(), target.height())
-        self.preview.setPixmap(scaled)
+        ))
         self.preview.setAlignment(Qt.AlignmentFlag.AlignCenter)
 
     # ------------------------------------------------------------------ мышь

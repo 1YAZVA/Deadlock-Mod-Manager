@@ -112,6 +112,20 @@ class ManagerFlowTests(unittest.TestCase):
             self.assertEqual(self.window._stack.currentIndex(),index)
             self.assertTrue(self.window._nav_buttons[self.window._nav_indices.index(index)].isChecked())
 
+    def test_sidebar_can_collapse_without_losing_navigation_or_actions(self):
+        window = self.window
+        self.assertEqual(window._sidebar.width(), 218)
+        window._collapse_btn.click()
+        self.assertEqual(window._sidebar.width(), 66)
+        self.assertTrue(all(not b.text() and not b.icon().isNull() for b in window._nav_buttons))
+        window._nav_buttons[window._nav_indices.index(0)].click()
+        self.assertEqual(window._stack.currentIndex(), 0)
+        self.assertEqual(window._sidebar_repair_btn.accessibleName(), "Починить моды")
+        window._on_mod_update_stats(4)
+        window._collapse_btn.click()
+        self.assertIn("4", window._mod_updates_nav.text())
+        self.assertEqual(window._sidebar.width(), 218)
+
     def test_queue_and_update_count_feed_dashboard(self):
         with patch.object(self.window._dashboard_page, "refresh_stats") as stats:
             self.window._mods_page.queue_changed.emit(3)

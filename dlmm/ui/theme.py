@@ -16,17 +16,17 @@
 """
 from __future__ import annotations
 
-BG = "#0d1110"           # --bg      общий фон
-SIDEBAR = "#121614"      # --panel2  боковая панель, шапки таблиц
-CARD = "#161c1a"         # --panel   поля ввода, меню, таблицы
-CARD_A = "#1a211e"       # верх диагонального градиента карточек
-CARD_HOVER = "#1d2622"   # --accent-hover  наведение
-BORDER = "#2a332f"       # --line    рамки
+BG = "#101311"           # --bg      общий фон
+SIDEBAR = "#141815"      # --panel2  боковая панель, шапки таблиц
+CARD = "#1a1f1b"         # --panel   поля ввода, меню, таблицы
+CARD_A = "#202721"       # верх диагонального градиента карточек
+CARD_HOVER = "#252d27"   # --accent-hover  наведение
+BORDER = "#313a32"       # --line    рамки
 TEXT = "#e8e6e0"         # --ink     основной текст
-DIM = "#a4afa8"          # --muted2  вторичный текст
-ACCENT = "#c8a96a"       # --accent  ЗОЛОТО — главный акцент
-ACCENT_LIGHT = "#d8bc7e" # верх градиента кнопок
-ACCENT_DARK = "#b3945a"  # низ градиента кнопок
+DIM = "#aab1ab"          # --muted2  вторичный текст
+ACCENT = "#d1b579"       # --accent  ЗОЛОТО — главный акцент
+ACCENT_LIGHT = "#e3c991" # верх градиента кнопок
+ACCENT_DARK = "#c8a86c"  # низ градиента кнопок
 ACCENT_PALE = "#ffdf9e"  # яркое золото при наведении
 DANGER = "#d06a5a"       # --danger  удаление/ошибки
 WARNING = "#e08a3c"      # --weapon  предупреждения
@@ -50,7 +50,7 @@ QLabel#logoTitle { font-family: "Unbounded", "Golos Text", sans-serif;
                    color: {ACCENT}; font-size: 16px; font-weight: 700;
                    letter-spacing: 1px; }
 QLabel#logoSub   { color: {DIM}; font-size: 10px; letter-spacing: 5px; }
-QLabel#h2        { font-size: 16px; font-weight: 600; color: {TEXT}; }
+QLabel#h2        { font-size: 20px; font-weight: 700; color: {TEXT}; }
 QLabel#sectionTitle { font-family: "Unbounded", "Golos Text", sans-serif;
     font-size: 17px; font-weight: 700; color: {ACCENT_PALE}; letter-spacing: 1px; }
 QLabel#installedSummary { font-size: 13px; color: {DIM}; }
@@ -74,12 +74,12 @@ QWidget#sidebar, QFrame#sidebar {
 QFrame#modCard, QWidget#modCard {
     background: qlineargradient(x1:0, y1:0, x2:1, y2:1,
         stop:0 {CARD_A}, stop:1 {SIDEBAR});
-    border: 1px solid {BORDER}; border-radius: 12px; }
+    border: 1px solid {BORDER}; border-radius: 8px; }
 QFrame#modCard:hover, QWidget#modCard:hover { border-color: {ACCENT}; }
 QFrame#installedCard {
     background: qlineargradient(x1:0, y1:0, x2:1, y2:1,
         stop:0 {CARD_A}, stop:1 {SIDEBAR});
-    border: 1px solid {BORDER}; border-radius: 12px; }
+    border: 1px solid {BORDER}; border-radius: 8px; }
 QFrame#installedCard[active="true"] { border-color: rgba(200, 169, 106, 0.52); }
 QFrame#installedCard:hover { border-color: {ACCENT}; }
 QPushButton#installedDelete { background: transparent; border: 1px solid {BORDER};
@@ -91,8 +91,8 @@ QFrame#panel, QWidget#panel {
     background: {CARD}; border: 1px solid {BORDER}; border-radius: 12px; }
 
 QPushButton { background: {CARD_HOVER}; color: {TEXT};
-              border: 1px solid {BORDER}; border-radius: 10px;
-              padding: 8px 14px; font-size: 13px; }
+              border: 1px solid {BORDER}; border-radius: 7px;
+              padding: 7px 12px; font-size: 13px; }
 QPushButton:hover, QPushButton:focus { border-color: {ACCENT}; }
 QPushButton:pressed { background: {BORDER}; }
 QPushButton:disabled { color: {DIM}; background: {CARD}; border-color: {BORDER}; }
@@ -118,18 +118,30 @@ QPushButton#favStar:checked { color: {ACCENT}; }
 QPushButton#danger { background: transparent; border: 1px solid {DANGER};
                      color: {DANGER}; }
 QPushButton#danger:hover { background: rgba(208, 106, 90, 0.15); }
-QPushButton#nav { text-align: left; padding: 10px 14px; border: none;
-                  border-radius: 8px; color: {DIM}; font-size: 14px; border-left: 3px solid transparent;
+QPushButton#nav { text-align: left; padding: 8px 11px; border: 1px solid transparent;
+                  border-radius: 6px; color: {TEXT}; font-size: 13px;
                   background: transparent; }
 QPushButton#nav:hover { color: {TEXT}; background: {CARD_HOVER}; }
-QPushButton#nav:checked { color: {ACCENT_PALE}; background: rgba(200, 169, 106, 0.14);
-                          border-left: 3px solid {ACCENT};
-                          font-weight: 600; }
-QPushButton#navBig { text-align: center; padding: 12px; font-size: 14px;
-                     border-radius: 10px; }
+QPushButton#nav:checked { color: {ON_ACCENT}; background: {ACCENT_LIGHT};
+                         border-color: {ACCENT_LIGHT}; font-weight: 700; }
+QPushButton#nav[collapsed="true"] { text-align: center; padding: 9px 5px; }
+QPushButton#navBig { text-align: center; padding: 10px; font-size: 14px; border-radius: 7px; }
+QLabel#launcherBrand { color: {ACCENT_PALE}; font-family: "Unbounded", "Golos Text", sans-serif;
+    font-size: 13px; font-weight: 700; }
+QLabel#launcherBrandSub { color: {DIM}; font-size: 10px; font-weight: 500; }
+QLabel#navGroup { color: {DIM}; font-size: 10px; font-weight: 600; padding: 7px 9px 2px; }
+QFrame#launchToolbar { background: {SIDEBAR}; border-bottom: 1px solid {BORDER}; }
+QLabel#launchKicker { color: {ACCENT}; font-size: 10px; font-weight: 700; }
+QLabel#launchStatus { color: {TEXT}; font-size: 12px; }
+QPushButton#launchSecondary { background: transparent; border: 1px solid {BORDER}; padding: 8px 12px; }
+QPushButton#launchSecondary:hover { border-color: {ACCENT}; }
+QPushButton#launcherUtility { background: transparent; border: 1px solid {BORDER};
+    color: {DIM}; font-size: 12px; padding: 7px 8px; border-radius: 6px; }
+QPushButton#launcherUtility:hover { color: {TEXT}; border-color: {ACCENT}; }
+QLabel#launcherVersion { color: {DIM}; font-size: 11px; padding: 5px 0; }
 
 QFrame#filterPanel, QWidget#filterPanel {
-    background: {CARD}; border: 1px solid {BORDER}; border-radius: 12px; }
+    background: {CARD}; border: 1px solid {BORDER}; border-radius: 8px; }
 QFrame#downloadsPanel {
     background: {SIDEBAR}; border-top: 1px solid {ACCENT_DARK}; }
 QLabel#downloadsTitle { font-family: "Unbounded", "Golos Text", sans-serif;
