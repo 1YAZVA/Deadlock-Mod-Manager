@@ -63,8 +63,14 @@ class ManagerFlowTests(unittest.TestCase):
         from dlmm.core import steam
         page = self.window._settings_page
         page._per_page_spin.setValue(36)
-        with patch.object(steam, "is_game_running", return_value=False), patch.object(QMessageBox, "information"):
+        with (patch.object(steam, "is_game_running", return_value=False),
+              patch("dlmm.ui.settings_page.set_autostart"),
+              patch("dlmm.ui.settings_page.set_protocol_handler"),
+              patch.object(QMessageBox, "information"),
+              patch.object(QMessageBox, "warning") as warn):
+            # Real registry/machine changes never belong in an isolated UI test.
             page._save()
+            warn.assert_not_called()
         self.assertEqual(self.settings.per_page,36)
         self.assertTrue(self.mods.addons_dir.is_dir())
 
