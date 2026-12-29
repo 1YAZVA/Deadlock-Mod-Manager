@@ -169,5 +169,53 @@ class DashboardTests(unittest.TestCase):
             self.assertTrue(self.page._image_cache_file(self.records[0].preview_url).is_file())
 
 
+    def test_all_dashboard_covers_show_the_whole_frame_after_resize(self) -> None:
+        from PyQt6.QtGui import QColor, QPainter, QPixmap
+
+        def frame(width, height):
+            """Четыре разные кромки, чтобы тест заметил именно обрезку края."""
+            pixmap = QPixmap(width, height)
+            pixmap.fill(QColor("#808080"))
+            painter = QPainter(pixmap)
+            painter.fillRect(0, 0, width, height // 4, QColor("#22cc22"))
+            painter.fillRect(0, height * 3 // 4, width, height // 4, QColor("#eeee22"))
+            painter.fillRect(0, 0, width // 4, height, QColor("#ee2222"))
+            painter.fillRect(width * 3 // 4, 0, width // 4, height, QColor("#2222ee"))
+            painter.end()
+            return pixmap
+
+        self.page.show()
+        self._wait()
+        covers = [self.page._featured.cover, self.page._sections["popular"].cards[0].cover,
+                  self.page._sections["new"].cards[0].cover]
+        for viewport_width in (1150, 620):
+            self.page.resize(viewport_width, 780)
+            QTest.qWait(120)
+            for cover in covers:
+                for width, height in ((800, 140), (140, 800), (400, 400), (640, 360)):
+                    with self.subTest(viewport=viewport_width, cover=cover.height(), source=(width, height)):
+                        cover.set_pixmap(frame(width, height))
+                        QTest.qWait(10)
+                        target = cover._image_rect()
+                        self.assertAlmostEqual(target.width() / target.height(), width / height, places=5)
+                        self.assertGreaterEqual(target.left(), 4 - 0.01)
+                        self.assertGreaterEqual(target.top(), 4 - 0.01)
+                        self.assertLessEqual(target.right(), cover.width() - 4 + 0.01)
+                        self.assertLessEqual(target.bottom(), cover.height() - 4 + 0.01)
+                        self.assertAlmostEqual(target.center().x(), cover.width() / 2)
+                        self.assertAlmostEqual(target.center().y(), cover.height() / 2)
+                        img = cover.grab().toImage()
+                        # Все настоящие цветные края должны быть в нарисованном кадре.
+                        points = ((0.12, 0.5, "#ee2222"), (0.88, 0.5, "#2222ee"),
+                                  (0.5, 0.12, "#22cc22"), (0.5, 0.88, "#eeee22"))
+                        for fx, fy, hex_color in points:
+                            pixel = img.pixelColor(round(target.left() + target.width() * fx),
+                                                   round(target.top() + target.height() * fy))
+                            expected = QColor(hex_color)
+                            self.assertLess(max(abs(pixel.red() - expected.red()),
+                                                abs(pixel.green() - expected.green()),
+                                                abs(pixel.blue() - expected.blue())), 20)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -29,6 +29,7 @@ from PyQt6.QtWidgets import (
     QMessageBox,
     QPlainTextEdit,
     QPushButton,
+    QProgressBar,
     QScrollArea,
     QStyledItemDelegate,
     QVBoxLayout,
@@ -150,6 +151,9 @@ class ModsPage(QWidget):
         self._pending_search: str | None = None
         self._pending_refresh = False
         self._no_more = False
+        self._catalog_busy = False
+        self._catalog_started = False
+        self._catalog_error = ""
         self._downloads: dict[int, dict] = {}
         self._download_seq = 0
         self._favorites_only = False
@@ -338,6 +342,34 @@ class ModsPage(QWidget):
 
         root.addWidget(filters)
 
+        # Состояние запроса видно сразу, даже когда в сетке ещё нет карточек.
+        self._catalog_state = QFrame()
+        self._catalog_state.setObjectName("filterPanel")
+        state_layout = QVBoxLayout(self._catalog_state)
+        state_layout.setContentsMargins(18, 12, 18, 12)
+        self._catalog_state_title = QLabel("Загружаем каталог модов…")
+        self._catalog_state_title.setObjectName("h2")
+        self._catalog_state_title.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._catalog_state_title.setWordWrap(True)
+        state_layout.addWidget(self._catalog_state_title)
+        self._catalog_state_detail = QLabel("Получаем список модов с GameBanana. Это может занять несколько секунд.")
+        self._catalog_state_detail.setObjectName("dim")
+        self._catalog_state_detail.setTextFormat(Qt.TextFormat.PlainText)
+        self._catalog_state_detail.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._catalog_state_detail.setWordWrap(True)
+        state_layout.addWidget(self._catalog_state_detail)
+        self._catalog_progress = QProgressBar()
+        self._catalog_progress.setRange(0, 0)  # без выдуманного процента
+        self._catalog_progress.setTextVisible(False)
+        self._catalog_progress.setMaximumWidth(360)
+        self._catalog_progress.setFixedHeight(8)
+        state_layout.addWidget(self._catalog_progress, 0, Qt.AlignmentFlag.AlignHCenter)
+        self._catalog_retry = QPushButton("Повторить загрузку")
+        self._catalog_retry.clicked.connect(self._retry_catalog)
+        state_layout.addWidget(self._catalog_retry, 0, Qt.AlignmentFlag.AlignHCenter)
+        self._catalog_retry.hide()
+        root.addWidget(self._catalog_state)
+
         # --- сетка карточек
         self._grid_holder = QWidget()
         self._grid = QGridLayout(self._grid_holder)
@@ -393,30 +425,32 @@ class ModsPage(QWidget):
         self._sync_filter_buttons()
 
         # первая загрузка — чуть позже показа окна, чтобы UI отрисовался
-        QTimer.singleShot(150, self.refresh)
+        QTimer.singleShot(150, self._initial_catalog_load)
         QTimer.singleShot(450, self._load_categories)
 
     # ------------------------------------------------------------- каталог
+    def _initial_catalog_load(self) -> None:
+        if not self._catalog_started and not self._closing:
+            self.refresh()
+
     def refresh(self) -> None:
         """Сбрасывает каталог и грузит первую страницу с текущими фильтрами."""
-        if self._loader is not None and self._loader.isRunning():
+        if self._closing:
+            return
+        if self._loader is not None or self._search_worker is not None:
             self._pending_refresh = True
             return
-        if self._search_worker is not None and self._search_worker.isRunning():
-            self._pending_refresh = True
+        # Повтор через «Обновить» сохраняет активный поиск и выбранные фильтры.
+        if self._search_mode and self._search_query:
+            self._run_search(self._search_query)
             return
-        if self._search.text():
-            # «Обновить» и смена фильтра возвращают полноценный каталог,
-            # а не срез по старому поисковому запросу.
-            self._search.blockSignals(True)
-            self._search.clear()
-            self._search.blockSignals(False)
         self._pending_search = None
         self._pending_refresh = False
         self._search_mode = False
         self._search_query = ""
         self._search_page = 0
         self._no_more = False
+        self._catalog_error = ""
         self._clear_cards()
         self._page = 0
         self._total = 0
@@ -747,6 +781,7 @@ class ModsPage(QWidget):
         self._search_query = query
         self._search_page = 0
         self._no_more = False
+        self._catalog_error = ""
         self._total = 0
         self._clear_cards()
         self._scroll.verticalScrollBar().setValue(0)
@@ -761,12 +796,21 @@ class ModsPage(QWidget):
         if query == self._search.text().strip():
             self._run_search(query)
 
+    def _retry_catalog(self) -> None:
+        # Не сбрасываем фильтры, поиск или уже загруженные страницы.
+        if self._closing or self._loader is not None or self._search_worker is not None:
+            return
+        self._catalog_error = ""
+        self._fetch()
+
     def _fetch(self) -> None:
+        if self._closing or self._exhausted() or self._loader is not None or self._search_worker is not None:
+            return
         if self._search_mode:
             self._fetch_search()
             return
-        if self._loader is not None and self._loader.isRunning():
-            return
+        self._catalog_started = True
+        self._catalog_error = ""
         self._set_busy(True)
         self._error_label.hide()
         self._loader = CatalogLoader(
@@ -784,8 +828,10 @@ class ModsPage(QWidget):
         self._loader.start()
 
     def _fetch_search(self) -> None:
-        if self._search_worker is not None and self._search_worker.isRunning():
+        if self._closing or self._search_worker is not None or self._loader is not None or self._exhausted():
             return
+        self._catalog_started = True
+        self._catalog_error = ""
         self._set_busy(True)
         self._error_label.hide()
         self._search_worker = SearchLoader(
@@ -810,16 +856,20 @@ class ModsPage(QWidget):
             QTimer.singleShot(0, self.refresh)
             return
         QTimer.singleShot(0, self._run_pending_search)
+        if not self._catalog_error:
+            QTimer.singleShot(0, self._autoload_if_needed)
 
     def _on_search_loaded(self, records: list, total: int) -> None:
         self._search_page += 1
         self._total = total
         if not records:
             self._no_more = True
+        previous = len(self._cards)
         self._append_records(records)
+        if len(self._cards) == previous:
+            self._no_more = True
         self._update_counts()
         self._set_busy(False)
-        QTimer.singleShot(0, self._autoload_if_needed)
 
     def _on_loader_finished(self) -> None:
         if self._loader is not None:
@@ -830,8 +880,11 @@ class ModsPage(QWidget):
             QTimer.singleShot(0, self.refresh)
             return
         QTimer.singleShot(0, self._run_pending_search)
+        if not self._catalog_error:
+            QTimer.singleShot(0, self._autoload_if_needed)
 
     def _set_busy(self, busy: bool) -> None:
+        self._catalog_busy = busy
         self._refresh_btn.setEnabled(not busy)
         self._more_btn.setEnabled(not busy and not self._exhausted())
         self._search_btn.setEnabled(not busy)
@@ -845,6 +898,35 @@ class ModsPage(QWidget):
         ):
             button.setEnabled(not busy)
         self._more_btn.setText("Загрузка…" if busy else "Загрузить ещё")
+        self._update_catalog_state()
+
+    def _update_catalog_state(self) -> None:
+        if self._favorites_only:
+            busy = False
+            error = ""
+        else:
+            busy = self._catalog_busy or (not self._catalog_started and not self._cards)
+            error = self._catalog_error
+        visible = self._visible_cards()
+        self._catalog_progress.setVisible(busy)
+        self._catalog_retry.setVisible(bool(error) and not busy)
+        if busy:
+            self._catalog_state_title.setText("Ищем моды…" if self._search_mode else
+                "Загружаем ещё моды…" if self._cards else "Загружаем каталог модов…")
+            self._catalog_state_detail.setText("Получаем данные с GameBanana. Это может занять несколько секунд.")
+        elif error:
+            self._catalog_state_title.setText("Не удалось загрузить моды")
+            self._catalog_state_detail.setText(f"{error}\nПроверьте соединение и повторите. Выбранные фильтры сохранятся.")
+        elif not visible:
+            self._catalog_state_title.setText("Ничего не найдено")
+            if self._favorites_only:
+                detail = "В избранном пока нет подходящих модов. Добавляйте их звёздочкой в каталоге."
+            elif self._search.text().strip() and not self._search_mode:
+                detail = "Среди загруженных модов совпадений нет. Нажмите Enter для поиска по всему GameBanana."
+            else:
+                detail = "По этим критериям модов нет. Попробуйте другой запрос или измените фильтры."
+            self._catalog_state_detail.setText(detail)
+        self._catalog_state.setVisible(bool(busy or error or not visible))
 
     def _exhausted(self) -> bool:
         """Все доступные записи уже загружены — «Загрузить ещё» не нужен."""
@@ -889,23 +971,26 @@ class ModsPage(QWidget):
                 self._load_preview(card)
         self._relayout()
         self._sync_download_cards()
+        self._update_catalog_state()
 
     def _on_loaded(self, records: list, next_page: int, total: int) -> None:
         self._page = next_page - 1
         self._total = total
+        previous = len(self._cards)
         self._append_records(records)
+        if len(self._cards) == previous:
+            self._no_more = True
         self._update_counts()
         self._set_busy(False)
-        QTimer.singleShot(0, self._autoload_if_needed)
 
     def _on_error(self, message: str) -> None:
+        self._catalog_error = self._friendly_error(message)
         self._set_busy(False)
-        prefix = "Ошибка поиска" if self._search_mode else "Ошибка загрузки каталога"
-        self._error_label.setText(f"{prefix}: {message}")
-        self._error_label.show()
-        self._count_label.setText("Каталог недоступен — нажмите «Обновить»")
+        self._error_label.hide()
+        self._count_label.setText("Не удалось загрузить моды — нажмите «Повторить загрузку»")
 
     def _update_counts(self) -> None:
+        self._update_catalog_state()
         visible = self._visible_cards()
         if self._favorites_only:
             query = self._search.text().strip()
@@ -1110,11 +1195,13 @@ class ModsPage(QWidget):
 
     def _autoload_if_needed(self) -> None:
         """Догружает каталог, если пользователь у конца списка."""
-        if self._exhausted():
+        if (self._closing or self._exhausted() or self._catalog_error or self._favorites_only
+                or (not self._catalog_started and not self._total)):
             return
-        if self._loader is not None and self._loader.isRunning():
+        if self._loader is not None or self._search_worker is not None:
             return
-        if self._search_worker is not None and self._search_worker.isRunning():
+        # Пустой локальный поиск не должен самопроизвольно листать весь API.
+        if self._search.text().strip() and not self._search_mode and not self._layout_visible:
             return
         bar = self._scroll.verticalScrollBar()
         if bar.maximum() <= 0 or bar.value() >= bar.maximum() - 280:

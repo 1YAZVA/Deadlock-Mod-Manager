@@ -148,12 +148,14 @@ def _trusted_cover(url: str) -> bool:
 
 
 class _Cover(QWidget):
-    """Обложка пропорциональна, с закруглением; без изображения — честная заглушка."""
+    """Целая обложка без обрезки и растяжения; поля дополняют фон карточки."""
 
-    def __init__(self, height: int = 128, parent=None) -> None:
+    def __init__(self, height: int = 128, parent=None, *, max_height: int = 240) -> None:
         super().__init__(parent)
         self._pixmap = QPixmap()
         self._letter = "?"
+        self._min_height = height
+        self._max_height = max(height, max_height)
         self.setFixedHeight(height)
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         self.setAccessibleName("Обложка мода")
@@ -168,6 +170,25 @@ class _Cover(QWidget):
         self._pixmap = pixmap
         self.update()
 
+    def resizeEvent(self, event) -> None:  # noqa: N802 (Qt API)
+        super().resizeEvent(event)
+        # Обычный видеокадр 16:9 не превращается в узкую полосу при широком окне.
+        height = max(self._min_height, min(self._max_height, round(self.width() * 9 / 16)))
+        if self.height() != height:
+            self.setFixedHeight(height)
+
+    def _image_rect(self) -> QRectF:
+        """Аналог object-fit: contain. Все четыре края исходника остаются видны."""
+        # Небольшой внутренний отступ также сохраняет углы целого кадра.
+        frame = QRectF(self.rect()).adjusted(4, 4, -4, -4)
+        if self._pixmap.isNull() or frame.width() <= 0 or frame.height() <= 0:
+            return QRectF()
+        w, h = self._pixmap.width(), self._pixmap.height()
+        scale = min(frame.width() / w, frame.height() / h)
+        width, height = w * scale, h * scale
+        return QRectF(frame.center().x() - width / 2, frame.center().y() - height / 2,
+                      width, height)
+
     def paintEvent(self, event) -> None:  # noqa: N802 (Qt API)
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
@@ -175,14 +196,10 @@ class _Cover(QWidget):
         rect = QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
         path = QPainterPath()
         path.addRoundedRect(rect, 9.0, 9.0)
-        p.setClipPath(path)
         p.fillPath(path, QColor(CARD_A))
-        if not self._pixmap.isNull() and rect.width() > 0 and rect.height() > 0:
-            w, h = self._pixmap.width(), self._pixmap.height()
-            ratio = rect.width() / rect.height()
-            src = (QRectF((w - h * ratio) / 2, 0, h * ratio, h) if w / h > ratio
-                   else QRectF(0, (h - w / ratio) / 2, w, w / ratio))
-            p.drawPixmap(rect, self._pixmap, src)
+        target = self._image_rect()
+        if not target.isEmpty():
+            p.drawPixmap(target, self._pixmap, QRectF(self._pixmap.rect()))
         else:
             p.setPen(QColor(ACCENT))
             font = p.font()
@@ -285,7 +302,7 @@ class _Featured(QFrame):
         root.addWidget(_Text("РЕКОМЕНДОВАННЫЙ МОД", "dashboardOverline"))
         self.body = QBoxLayout(QBoxLayout.Direction.LeftToRight)
         self.body.setSpacing(15)
-        self.cover = _Cover(204)
+        self.cover = _Cover(204, max_height=360)
         self.cover.hide()
         self.body.addWidget(self.cover, 3)
         text = QWidget()
