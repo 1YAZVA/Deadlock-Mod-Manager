@@ -94,6 +94,7 @@ class ModRecord:
     profile_url: str = ""
     preview_url: str = ""
     tags: tuple[str, ...] = field(default_factory=tuple)
+    obsolete: bool | None = None
 
 
 @dataclass
@@ -107,6 +108,23 @@ class ModFile:
     downloads: int = 0
     md5: str = ""
     date_added: int = 0
+    analysis_state: str = ""
+    analysis_result: str = ""
+    av_state: str = ""
+    av_result: str = ""
+
+    def check_label(self) -> str:
+        """Состояние проверки самого файла, не совместимость с игрой."""
+        analysis = self.analysis_state.casefold()
+        av = self.av_state.casefold()
+        if analysis == "done" and self.analysis_result.casefold() == "ok" and av == "done" and self.av_result.casefold() == "clean":
+            return "GameBanana: анализ и антивирус — OK"
+        if (analysis == "done" and self.analysis_result.casefold() not in ("", "ok", "unknown")
+                or av == "done" and self.av_result.casefold() not in ("", "clean", "unknown")):
+            return f"GameBanana: есть замечания к файлу ({self.analysis_result or '—'} / {self.av_result or '—'})"
+        if analysis == "pending" or av == "pending":
+            return "GameBanana: проверка файла ожидается"
+        return "GameBanana: результат проверки неизвестен"
 
 
 def safe_filename(name: str, fallback: str = "mod.vpk") -> str:
@@ -180,6 +198,7 @@ def record_to_dict(record: ModRecord) -> dict:
         "profile_url": record.profile_url,
         "preview_url": record.preview_url,
         "tags": list(record.tags),
+        "obsolete": record.obsolete,
     }
 
 
@@ -222,6 +241,7 @@ def record_from_dict(data: dict) -> ModRecord | None:
         profile_url=as_str("profile_url"),
         preview_url=as_str("preview_url"),
         tags=tuple(str(tag) for tag in tags),
+        obsolete=data.get("obsolete") if isinstance(data.get("obsolete"), bool) else None,
     )
 
 
@@ -483,6 +503,7 @@ class GameBananaClient:
             profile_url=str(raw.get("_sProfileUrl") or ""),
             preview_url=first_image_url(raw.get("_aPreviewMedia")),
             tags=tuple(str(t) for t in (raw.get("_aTags") or ())),
+            obsolete=raw.get("_bIsObsolete") if isinstance(raw.get("_bIsObsolete"), bool) else None,
         )
 
     # -------------------------------------------------------------- профиль
@@ -524,6 +545,10 @@ class GameBananaClient:
                     downloads=int(raw.get("_nDownloadCount") or 0),
                     md5=str(raw.get("_sMd5Checksum") or ""),
                     date_added=int(raw.get("_tsDateAdded") or 0),
+                    analysis_state=str(raw.get("_sAnalysisState") or ""),
+                    analysis_result=str(raw.get("_sAnalysisResult") or ""),
+                    av_state=str(raw.get("_sAvState") or ""),
+                    av_result=str(raw.get("_sAvResult") or ""),
                 )
             )
         description = str(
@@ -538,6 +563,7 @@ class GameBananaClient:
             "name": str(data.get("_sName") or ""),
             "author": str((data.get("_aSubmitter") or {}).get("_sName") or ""),
             "description": description[:600],
+            "obsolete": data.get("_bIsObsolete") if isinstance(data.get("_bIsObsolete"), bool) else None,
             "profile_url": str(data.get("_sProfileUrl") or ""),
             "preview_url": first_image_url(data.get("_aPreviewMedia")),
             "files": files,

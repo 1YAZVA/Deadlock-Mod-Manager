@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+import time
 
 from PyQt6.QtCore import QThread, pyqtSignal
 
@@ -118,7 +119,7 @@ class SearchLoader(QThread):
 class DownloadWorker(QThread):
     """Скачивает файл мода с прогрессом, проверкой MD5 и поддержкой отмены."""
 
-    progress = pyqtSignal(int, int)  # done, total
+    progress = pyqtSignal(object, object)  # Python int: файлы могут быть больше 2 ГБ
     done = pyqtSignal(object)        # Path
     err = pyqtSignal(str)
 
@@ -145,16 +146,26 @@ class DownloadWorker(QThread):
         self._cancelled = True
 
     def run(self) -> None:
+        last_emit = 0.0
+        latest = (0, 0)
+        def report(done, total):
+            nonlocal last_emit, latest
+            latest = (done, total)
+            now = time.monotonic()
+            if now - last_emit >= 0.1 or (total and done == total):
+                last_emit = now
+                self.progress.emit(done, total)
         try:
             path = self._client.download_file(
                 self._url,
                 self._dest,
-                progress_cb=lambda d, t: self.progress.emit(d, t),
+                progress_cb=report,
                 cancel_cb=lambda: self._cancelled,
                 expected_md5=self._expected_md5,
             )
             if self._cancelled:
                 return
+            self.progress.emit(*latest)
             self.done.emit(path)
         except Exception as exc:  # noqa: BLE001
             self.err.emit(str(exc))
@@ -163,7 +174,7 @@ class DownloadWorker(QThread):
 class UpdateDownloadWorker(QThread):
     """Скачивает установщик обновления с GitHub Releases."""
 
-    progress = pyqtSignal(int, int)  # done, total
+    progress = pyqtSignal(object, object)  # Python int: файлы могут быть больше 2 ГБ
     done = pyqtSignal(object)        # Path
     err = pyqtSignal(str)
 

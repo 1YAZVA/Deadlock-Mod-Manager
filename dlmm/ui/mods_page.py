@@ -148,20 +148,22 @@ class ModsPage(QWidget):
         self._pending_search: str | None = None
         self._pending_refresh = False
         self._no_more = False
-        self._profile_workers: dict[int, ApiWorker] = {}
         self._downloads: dict[int, dict] = {}
         self._download_seq = 0
         self._favorites_only = False
         self._fav_cards: dict[int, ModCard] = {}
         self._notify_seq = 0
-        self._choosing = False
-        self._pending_choose: list[tuple[ModRecord, dict]] = []
+        self._active_download: int | None = None
+        self._closing = False
+        self._batch_success = False
+        self._batch_failed = False
+        self._card_failures: dict[tuple[str, int], str] = {}
+        self._card_cancelled: set[tuple[str, int]] = set()
         self._audio_mode = False
         self._downloads_panel = None
         # Очередь импортированной сборки: моды скачиваются по одному,
         # чтобы не забивать канал и общую панель загрузок.
         self._collection_queue: list[CollectionItem] = []
-        self._collection_workers: set[ApiWorker] = set()
         self._collection_running = False
         self._collection_total = 0
         self._collection_done = 0
@@ -291,8 +293,10 @@ class ModsPage(QWidget):
         category_flow.addWidget(self._audio_btn)
         fl.addLayout(category_flow)
 
-        self._hero_toggle = QPushButton("Герои  ·  развернуть")
+        self._hero_toggle = QPushButton("Выбрать героя  ▾")
         self._hero_toggle.setObjectName("heroToggle")
+        self._hero_toggle.setCheckable(True)
+        self._hero_toggle.setToolTip("Открыть список героев и отфильтровать моды по персонажу")
         self._hero_toggle.setCursor(Qt.CursorShape.PointingHandCursor)
         self._hero_toggle.clicked.connect(self._toggle_heroes)
         fl.addWidget(self._hero_toggle)
@@ -508,7 +512,7 @@ class ModsPage(QWidget):
         if self._hero_toggle is not None:
             # Звуки не делятся по героям — в режиме «Аудио» список прячем.
             self._hero_toggle.setVisible(not self._audio_mode)
-            arrow = "свернуть" if self._hero_panel_open else "развернуть"
+            arrow = "▴" if self._hero_panel_open else "▾"
             count = len(self._heroes or [])
             suffix = (
                 f"  ·  {count} {_plural(count, 'герой', 'героя', 'героев')}"
@@ -516,7 +520,9 @@ class ModsPage(QWidget):
                 else ""
             )
             chosen = f"  ·  {self._hero_name()}" if self._hero_id else ""
-            self._hero_toggle.setText(f"Герои  ·  {arrow}{suffix}{chosen}")
+            label = "Скрыть список героев" if self._hero_panel_open else "Выбрать героя"
+            self._hero_toggle.setText(f"{label}  {arrow}{suffix}{chosen}")
+            self._hero_toggle.setChecked(self._hero_panel_open)
         if self._hero_scroll is not None:
             self._hero_scroll.setVisible(
                 self._hero_panel_open and not self._audio_mode
@@ -782,6 +788,18 @@ class ModsPage(QWidget):
         }
         favorite_ids = self._favorite_ids()
         known_ids = {card.record.mod_id for card in self._cards}
+        live_favorites = {self._record_key(record): record_to_dict(record)
+                          for record in records if record.mod_id in favorite_ids}
+        changed = False
+        for index, item in enumerate(self._settings.favorites):
+            cached = record_from_dict(item)
+            if cached is not None and self._record_key(cached) in live_favorites:
+                live = live_favorites[self._record_key(cached)]
+                if live != item:
+                    self._settings.favorites[index] = live
+                    changed = True
+        if changed:
+            self._settings.save()
         for record in records:
             # При пагинации каталог может «сдвинуться» и отдать уже загруженный мод.
             if record.mod_id in known_ids:
@@ -799,6 +817,7 @@ class ModsPage(QWidget):
             if record.preview_url:
                 self._load_preview(card)
         self._relayout()
+        self._sync_download_cards()
 
     def _on_loaded(self, records: list, next_page: int, total: int) -> None:
         self._page = next_page - 1
@@ -958,6 +977,7 @@ class ModsPage(QWidget):
                 card.hide()
                 card.deleteLater()
             self._fav_cards.pop(mod_id, None)
+        self._sync_download_cards()
         return wanted
 
     def _clear_favorite_cards(self) -> None:
@@ -1153,88 +1173,152 @@ class ModsPage(QWidget):
             return
         self._request_profile(record, None)
 
-    def _request_profile(self, record: ModRecord, file_id: int | None) -> bool:
-        """Запускает загрузку профиля; True — запрос поставлен в очередь."""
-        if record.mod_id in self._profile_workers:
+    @staticmethod
+    def _record_key(record: ModRecord) -> tuple[str, int]:
+        return record.model.casefold(), record.mod_id
+
+    def _request_profile(self, record: ModRecord, file_id: int | None,
+                         collection: bool = False) -> bool:
+        """Клик сразу создаёт строку в FIFO, профиль загружается по очереди."""
+        if self._closing:
             return False
-        fn = (
-            self._client.get_sound_profile
-            if record.model.casefold() == "sound"
-            else self._client.get_mod_profile
-        )
-        worker = ApiWorker(fn, record.mod_id, parent=self)
-        self._profile_workers[record.mod_id] = worker
-        worker.ok.connect(
-            lambda profile, rec=record, fid=file_id: self._on_profile_loaded(
-                profile, rec, fid
-            )
-        )
-        worker.err.connect(
-            lambda message, rec=record: self._on_profile_error(message, rec)
-        )
-        worker.finished.connect(lambda rec=record: self._on_profile_finished(rec))
-        worker.start()
+        key = self._record_key(record)
+        if any(self._record_key(e["ctx"][0]) == key for e in self._downloads.values()):
+            self._notify(f"«{record.name}» уже в очереди.")
+            return False
+        return self._enqueue_download(record, {}, None, file_id, collection)
+
+    def _enqueue_download(self, record: ModRecord, profile: dict,
+                          file_item: ModFile | None, requested_file: int | None,
+                          collection: bool) -> bool:
+        if self._closing:
+            return False
+        if not self._downloads:
+            self._batch_success = self._batch_failed = False
+        self._download_seq += 1
+        token = self._download_seq
+        self._downloads[token] = {
+            "ctx": (record, profile, file_item),
+            "requested_file": requested_file,
+            "worker": None,
+            "state": "queued",
+            "done": False, "failed": False, "cancelled": False,
+            "collection": collection, "bytes": 0, "total": 0, "speed": 0.0,
+            "time": time.monotonic(),
+        }
+        self._card_failures.pop(self._record_key(record), None)
+        self._card_cancelled.discard(self._record_key(record))
+        if self._downloads_panel is not None:
+            self._downloads_panel.enqueue(token, profile.get("name") or record.name,
+                                         size=file_item.size if file_item else 0)
+        self._sync_download_cards()
+        # Не начинаем внутри обработчика клика — очередь сначала видна в UI.
+        QTimer.singleShot(0, self._pump_download_queue)
         return True
 
-    def _on_profile_finished(self, record: ModRecord) -> None:
-        worker = self._profile_workers.pop(record.mod_id, None)
-        if worker is not None:
-            worker.deleteLater()
+    def _pump_download_queue(self) -> None:
+        if self._closing or self._active_download is not None:
+            return
+        if not self._downloads:
+            if (self._settings.launch_after_install and self._batch_success
+                and not self._batch_failed and not self._collection_running
+                and self._mods.mods_search_path_enabled()):
+                self._batch_success = False
+                steam.launch_game()
+            return
+        token, entry = next(iter(self._downloads.items()))
+        self._active_download = token
+        record, profile, file_item = entry["ctx"]
+        if self._downloads_panel is not None:
+            self._downloads_panel.start(token, profile.get("name") or record.name)
+        if file_item is not None:
+            self._begin_file_download(token)
+            return
+        entry["state"] = "preparing"
+        self._sync_download_cards()
+        if self._downloads_panel is not None:
+            self._downloads_panel.stage(token, "Получаем список файлов…")
+        fn = (self._client.get_sound_profile if record.model.casefold() == "sound"
+              else self._client.get_mod_profile)
+        worker = ApiWorker(fn, record.mod_id, parent=self)
+        entry["worker"] = worker
+        worker.ok.connect(lambda result, t=token: self._on_queued_profile(t, result))
+        worker.err.connect(lambda message, t=token: self._on_queued_profile_error(t, message))
+        worker.finished.connect(lambda t=token, w=worker: self._on_queued_profile_finished(t, w))
+        worker.start()
 
-    def _on_profile_error(self, message: str, record: ModRecord) -> None:
-        text = self._friendly_error(message)
-        self._error_label.setText(f"GameBanana: {text}")
-        self._error_label.show()
-        self._notify(f"Не удалось получить файлы «{record.name}»: {text}", ms=10000)
+    def _on_queued_profile(self, token: int, profile: dict) -> None:
+        entry = self._downloads.get(token)
+        if entry is not None and not entry["cancelled"]:
+            entry["profile_result"] = profile
 
-    def _on_profile_loaded(
-        self, profile: dict, record: ModRecord, file_id: int | None
-    ) -> None:
+    def _resolve_queued_profile(self, token: int, profile: dict) -> None:
+        entry = self._downloads.get(token)
+        if not entry or entry["cancelled"] or self._closing:
+            return
+        record, _, _ = entry["ctx"]
         files: list[ModFile] = profile.get("files") or []
         if not files:
-            self._notify("У этого мода нет файлов для скачивания.")
+            self._on_queued_profile_error(token, "У этого мода нет файлов для скачивания.")
             return
-        if file_id is None and len(files) > 1 and self._choosing:
-            # Окно выбора уже открыто — не наслаиваем второе, а запомним
-            # запрос и покажем его после закрытия текущего.
-            self._pending_choose.append((record, profile))
-            return
-        self._choose_and_download(record, profile, files, file_id)
-
-    def _choose_and_download(
-        self,
-        record: ModRecord,
-        profile: dict,
-        files: list[ModFile],
-        file_id: int | None,
-    ) -> None:
-        target: ModFile | None = None
-        if file_id is not None:
-            # установка по ссылке GameBanana «в 1 клик»: нужен конкретный файл
-            target = next((f for f in files if f.file_id == file_id), files[0])
-        elif len(files) == 1:
+        requested = entry["requested_file"]
+        if requested is not None:
+            target = next((f for f in files if f.file_id == requested), None)
+            if target is None and entry["collection"]:
+                target = files[0]
+            if target is None:
+                self._on_queued_profile_error(token, "Выбранный файл больше недоступен.")
+                return
+        elif len(files) == 1 or entry["collection"]:
             target = files[0]
         else:
-            self._choosing = True
-            try:
-                target = self._choose_file(
-                    profile.get("name") or record.name,
-                    files,
-                    is_sound=record.model.casefold() == "sound",
-                )
-            finally:
-                self._choosing = False
-        if target is not None:
-            self._start_download(record, profile, target)
-        self._run_pending_choose()
-
-    def _run_pending_choose(self) -> None:
-        if self._choosing or not self._pending_choose:
+            if self._downloads_panel is not None:
+                self._downloads_panel.stage(token, "Выберите вариант файла…")
+            target = self._choose_file(profile.get("name") or record.name, files,
+                                       is_sound=record.model.casefold() == "sound")
+        if entry["cancelled"] or self._closing or target is None:
+            entry["cancelled"] = True
             return
-        record, profile = self._pending_choose.pop(0)
-        files = profile.get("files") or []
-        if files:
-            self._choose_and_download(record, profile, files, None)
+        if any(t != token and e["ctx"][2] is not None and
+               e["ctx"][2].file_id == target.file_id for t, e in self._downloads.items()):
+            self._on_queued_profile_error(token, "Этот файл уже находится в очереди.")
+            return
+        entry["ctx"] = (record, profile, target)
+        if self._downloads_panel is not None:
+            self._downloads_panel.set_details(token, profile.get("name") or record.name,
+                                              target.size, f"{target.name} · {target.check_label()}")
+
+    def _on_queued_profile_error(self, token: int, message: str) -> None:
+        entry = self._downloads.get(token)
+        if not entry or entry["cancelled"]:
+            return
+        entry["failed"] = True
+        record, _, _ = entry["ctx"]
+        text = self._friendly_error(message)
+        self._card_failures[self._record_key(record)] = text
+        self._notify(f"Не удалось получить файлы «{record.name}»: {text}", ms=10000)
+        if self._downloads_panel is not None:
+            self._downloads_panel.fail(token, text,
+                retry=lambda r=record, f=entry.get("requested_file"): self._request_profile(r, f))
+
+    def _on_queued_profile_finished(self, token: int, worker) -> None:
+        entry = self._downloads.get(token)
+        worker.deleteLater()
+        if not entry:
+            return
+        entry["worker"] = None
+        # Диалог выбора открываем лишь после finished: иначе вложенный Qt
+        # event loop мог обработать finished до выбора файла.
+        if not entry["failed"] and not entry["cancelled"] and not self._closing:
+            result = entry.pop("profile_result", None)
+            if isinstance(result, dict):
+                self._resolve_queued_profile(token, result)
+            else:
+                self._on_queued_profile_error(token, "Не удалось получить файл.")
+        if entry["failed"] or entry["cancelled"] or self._closing or entry["ctx"][2] is None:
+            self._on_download_finished(token)
+        else:
+            self._begin_file_download(token)
 
     def _choose_file(
         self, mod_name: str, files: list[ModFile], is_sound: bool = False
@@ -1280,10 +1364,11 @@ class ModsPage(QWidget):
         for file_item in files:
             item = QListWidgetItem(
                 f"{_soft_wrap(file_item.name)}\n"
-                f"{human_size(file_item.size)} · скачиваний: {file_item.downloads}"
+                f"{human_size(file_item.size)} · скачиваний: {file_item.downloads}\n"
+                f"{file_item.check_label()} (не проверка совместимости)"
             )
             item.setData(Qt.ItemDataRole.UserRole, file_item)
-            item.setToolTip(file_item.name)
+            item.setToolTip(f"{file_item.name}\n{file_item.check_label()}\nСовместимость с текущей игрой не гарантирована.")
             listing.addItem(item)
         if files:
             listing.setCurrentRow(0)
@@ -1488,121 +1573,31 @@ class ModsPage(QWidget):
         self._install_next_collection_item()
 
     def _install_next_collection_item(self) -> None:
+        """Добавляет всю сборку в ту же видимую очередь; без окон выбора."""
         if not self._collection_running:
             return
-        if not self._collection_queue:
+        while self._collection_queue:
+            item = self._collection_queue.pop(0)
+            record = ModRecord(mod_id=item.mod_id, name=item.title, model=item.model,
+                               author=item.author, category=item.category)
+            if not self._request_profile(record, item.file_id, collection=True):
+                self._collection_done += 1
+                self._collection_skipped += 1
+        if self._collection_done >= self._collection_total:
             self._finish_collection()
-            return
-        item = self._collection_queue.pop(0)
-        record = ModRecord(
-            mod_id=item.mod_id,
-            name=item.title,
-            model=item.model,
-            author=item.author,
-            category=item.category,
-        )
-        fn = (
-            self._client.get_sound_profile
-            if item.model.casefold() == "sound"
-            else self._client.get_mod_profile
-        )
-        worker = ApiWorker(fn, item.mod_id, parent=self)
-        self._collection_workers.add(worker)
-        worker.ok.connect(
-            lambda profile, it=item, rec=record: self._on_collection_profile(
-                it, rec, profile
-            )
-        )
-        worker.err.connect(
-            lambda message, it=item: self._on_collection_profile_error(
-                it, message
-            )
-        )
-        worker.finished.connect(
-            lambda w=worker: self._cleanup_collection_worker(w)
-        )
-        worker.start()
-        number = self._collection_done + 1
-        self._notify(
-            f"Сборка {number}/{self._collection_total}: «{item.title}»…",
-            ms=15000,
-        )
-
-    def _on_collection_profile(
-        self, item: CollectionItem, record: ModRecord, profile: dict
-    ) -> None:
-        files: list[ModFile] = profile.get("files") or []
-        if not files:
-            self._collection_failed.append(item.title)
-            self._collection_done += 1
-            self._notify(
-                f"Сборка: у «{item.title}» нет файлов для скачивания.",
-                ms=12000,
-            )
-            QTimer.singleShot(0, self._install_next_collection_item)
-            return
-        target = None
-        if item.file_id is not None:
-            target = next(
-                (f for f in files if f.file_id == item.file_id), None
-            )
-        if target is None:
-            # Автор мог перезалить файл — берём первый, а не открываем окно.
-            target = files[0]
-        if not self._start_download(record, profile, target, collection=True):
-            # Этот файл уже качается вручную — не дублируем и идём дальше.
-            self._collection_done += 1
-            self._collection_skipped += 1
-            self._notify(
-                f"Сборка: «{item.title}» уже скачивается, пропускаю.",
-                ms=12000,
-            )
-            QTimer.singleShot(0, self._install_next_collection_item)
-
-    def _on_collection_profile_error(
-        self, item: CollectionItem, message: str
-    ) -> None:
-        self._collection_failed.append(item.title)
-        self._collection_done += 1
-        text = self._friendly_error(message)
-        logger.warning(
-            "Сборка: не удалось получить профиль «%s»: %s", item.title, message
-        )
-        self._notify(
-            f"Сборка: не удалось «{item.title}»: {text}", ms=15000
-        )
-        QTimer.singleShot(0, self._install_next_collection_item)
-
-    def _cleanup_collection_worker(self, worker: ApiWorker) -> None:
-        self._collection_workers.discard(worker)
-        worker.deleteLater()
 
     def _advance_collection(self, entry: dict) -> None:
-        """Вызывается после завершения загрузки мода из сборки."""
         if not entry.get("collection"):
-            return
-        name = entry["ctx"][0].name
-        if entry.get("cancelled"):
-            self._collection_queue.clear()
-            self._collection_running = False
-            self._notify(
-                f"Сборка остановлена: установлено "
-                f"{self._collection_ok} из {self._collection_total}.",
-                ms=15000,
-            )
             return
         self._collection_done += 1
         if entry.get("done") and not entry.get("failed"):
             self._collection_ok += 1
         else:
-            self._collection_failed.append(name)
-        if self._collection_done < self._collection_total:
-            self._notify(
-                f"Сборка: {self._collection_ok} из {self._collection_total} "
-                "установлено…",
-                ms=12000,
-            )
-        QTimer.singleShot(0, self._install_next_collection_item)
+            self._collection_failed.append(entry["ctx"][0].name)
+        if self._collection_done >= self._collection_total:
+            self._finish_collection()
+        else:
+            self._notify(f"Сборка: {self._collection_ok} из {self._collection_total} установлено…")
 
     def _finish_collection(self) -> None:
         self._collection_running = False
@@ -1618,19 +1613,15 @@ class ModsPage(QWidget):
                 failed += f" и ещё {len(self._collection_failed) - 4}"
             text += f" Не удалось: {failed}."
         self._notify(text, ms=25000)
-        if (self._settings.launch_after_install and self._collection_ok
-                and not self._collection_failed and not self.has_install_work()
-                and self._mods.mods_search_path_enabled()):
-            steam.launch_game()
 
     def has_install_work(self) -> bool:
         """Не начинать игровую сессию/ремонт до окончания установки."""
-        return bool(self._downloads or self._profile_workers or self._collection_running)
+        return bool(self._downloads or self._collection_running)
 
     def _is_downloading(self, file_id: int) -> bool:
         """Идёт ли уже скачивание этого файла (file_id уникален)."""
         return any(
-            entry["ctx"][2].file_id == file_id
+            entry["ctx"][2] is not None and entry["ctx"][2].file_id == file_id
             for entry in self._downloads.values()
         )
 
@@ -1644,57 +1635,88 @@ class ModsPage(QWidget):
         entry = self._downloads.get(token)
         if entry is None:
             return
+        entry["cancelled"] = True
         worker = entry.get("worker")
-        if worker is not None:
+        if worker is not None and isinstance(worker, DownloadWorker):
             worker.cancel()
+        elif token != self._active_download:
+            self._on_download_finished(token)
+        # Профиль выполняется в фоне; после его завершения не начнём скачивание.
 
-    def _start_download(
-        self,
-        record: ModRecord,
-        profile: dict,
-        file_item: ModFile,
-        collection: bool = False,
-    ) -> bool:
-        # Загрузки не блокируют каталог: прогресс идёт в общей панели внизу
-        # окна (как в Steam), отдельных окон больше нет.
-        if self._is_downloading(file_item.file_id):
-            self._notify(f"«{record.name}» уже скачивается.")
+    def _start_download(self, record: ModRecord, profile: dict,
+                        file_item: ModFile, collection: bool = False) -> bool:
+        if (self._is_downloading(file_item.file_id) or (record.mod_id and
+                any(self._record_key(e["ctx"][0]) == self._record_key(record)
+                    for e in self._downloads.values()))):
+            self._notify(f"«{record.name}» уже в очереди.")
             return False
+        return self._enqueue_download(record, profile, file_item, file_item.file_id, collection)
+
+    def _begin_file_download(self, token: int) -> None:
+        entry = self._downloads.get(token)
+        if not entry or self._closing or entry["cancelled"]:
+            self._on_download_finished(token)
+            return
+        record, profile, file_item = entry["ctx"]
         name = safe_filename(file_item.name, fallback=f"mod_{file_item.file_id}.vpk")
         dest = app_data_dir() / "downloads" / str(file_item.file_id) / name
-
-        self._download_seq += 1
-        token = self._download_seq
-        title = profile.get("name") or record.name
+        entry["state"] = "downloading"
+        entry["time"] = time.monotonic()
         if self._downloads_panel is not None:
-            self._downloads_panel.start(token, title)
-        worker = DownloadWorker(
-            self._client,
-            file_item.download_url,
-            dest,
-            expected_md5=file_item.md5,
-            parent=self,
-        )
-        worker.progress.connect(
-            lambda done, total, t=token: self._on_download_progress(t, done, total)
-        )
+            self._downloads_panel.set_details(token, profile.get("name") or record.name,
+                                              file_item.size, f"{file_item.name} · {file_item.check_label()}")
+            self._downloads_panel.stage(token, "Подключение к серверу…")
+        worker = DownloadWorker(self._client, file_item.download_url, dest,
+                                expected_md5=file_item.md5, parent=self)
+        entry["worker"] = worker
+        worker.progress.connect(lambda done, total, t=token: self._on_download_progress(t, done, total))
         worker.done.connect(lambda path, t=token: self._on_downloaded(t, path))
         worker.err.connect(lambda message, t=token: self._on_download_error(t, message))
         worker.finished.connect(lambda t=token: self._on_download_finished(t))
-        self._downloads[token] = {
-            "worker": worker,
-            "ctx": (record, profile, file_item),
-            "done": False,
-            "failed": False,
-            "cancelled": False,
-            "collection": collection,
-        }
+        self._sync_download_cards()
         worker.start()
-        return True
 
     def _on_download_progress(self, token: int, done: int, total: int) -> None:
+        entry = self._downloads.get(token)
+        if entry is None or entry.get("cancelled"):
+            return
+        now = time.monotonic()
+        dt = now - entry["time"]
+        if dt >= 0.25 or not entry["speed"]:
+            entry["speed"] = max(0.0, (done - entry.get("sample_bytes", 0)) / max(dt, 0.001))
+            entry["sample_bytes"], entry["time"] = done, now
+        entry["bytes"], entry["total"] = done, total
         if self._downloads_panel is not None:
             self._downloads_panel.progress(token, done, total)
+        self._sync_download_cards()
+
+    def _sync_download_cards(self) -> None:
+        """Состояние не зависит от того, какая страница каталога открыта."""
+        pending = {}
+        position = 0
+        for e in self._downloads.values():
+            if e.get("state") == "queued":
+                position += 1
+                idx = position
+            else:
+                idx = 0
+            pending[self._record_key(e["ctx"][0])] = (idx, e)
+        for card in list(self._cards) + list(self._fav_cards.values()):
+            key = self._record_key(card.record)
+            if key in pending:
+                idx, e = pending[key]
+                state = e.get("state", "downloading")
+                render = (state, e.get("bytes", 0), e.get("total", 0),
+                          e.get("speed", 0.0), idx, "")
+            elif key in self._card_failures:
+                render = ("failed", 0, 0, 0.0, 0, self._card_failures[key])
+            elif key in self._card_cancelled:
+                render = ("cancelled", 0, 0, 0.0, 0, "")
+            else:
+                render = ("idle", 0, 0, 0.0, 0, "")
+            if getattr(card, "_last_queue_render", None) != render:
+                card._last_queue_render = render
+                card.set_download_state(*render)
 
     def _friendly_error(self, message: str) -> str:
         """Переводит технический текст ошибки в понятную подсказку."""
@@ -1763,34 +1785,36 @@ class ModsPage(QWidget):
         worker = entry.get("worker")
         if worker is not None:
             worker.deleteLater()
-        # Сборка идёт строго по одному моду: следующий запускаем после
-        # завершения текущего — успешного, ошибочного или отменённого.
+        if self._active_download == token:
+            self._active_download = None
+        self._batch_success |= bool(entry.get("done") and not entry.get("failed") and not entry.get("cancelled"))
+        self._batch_failed |= bool(entry.get("failed") or entry.get("cancelled"))
+        if entry.get("cancelled"):
+            self._card_cancelled.add(self._record_key(entry["ctx"][0]))
         if entry.get("collection"):
             self._advance_collection(entry)
         panel = self._downloads_panel
-        if panel is None:
-            return
-        if entry.get("cancelled"):
-            panel.cancelled(token)
-            return
-        if entry.get("failed"):
-            return
-        if entry.get("done"):
-            panel.finish(token, "Установлено")
-        else:
-            panel.finish(token, "Скачано")
+        if panel is not None:
+            if entry.get("cancelled"):
+                panel.cancelled(token)
+            elif not entry.get("failed"):
+                panel.finish(token, entry.get("install_notice") or ("Установлено" if entry.get("done") else "Скачано"))
+        self._sync_download_cards()
+        if not self._closing:
+            QTimer.singleShot(0, self._pump_download_queue)
 
     def _on_download_error(self, token: int, message: str) -> None:
         entry = self._downloads.get(token)
         if entry is None:
             return
         worker = entry.get("worker")
-        cancelled = bool(worker is not None and worker.was_cancelled)
+        cancelled = bool(entry.get("cancelled") or (worker is not None and worker.was_cancelled))
         if cancelled:
             entry["cancelled"] = True
             return
         entry["failed"] = True
         text = self._friendly_error(message)
+        self._card_failures[self._record_key(entry["ctx"][0])] = text
         logger.warning("Ошибка загрузки «%s»: %s", entry["ctx"][0].name, message)
         self._notify(f"Ошибка загрузки: {text}", ms=12000)
         if self._downloads_panel is not None:
@@ -1805,9 +1829,13 @@ class ModsPage(QWidget):
 
     def _on_downloaded(self, token: int, path: Path) -> None:
         entry = self._downloads.get(token)
-        if entry is None:
+        if entry is None or self._closing or entry.get("cancelled"):
             return
         record, profile, file_item = entry["ctx"]
+        entry["state"] = "installing"
+        self._sync_download_cards()
+        if self._downloads_panel is not None:
+            self._downloads_panel.stage(token, "Установка мода…")
         entry["done"] = True
 
         meta = {
@@ -1831,6 +1859,7 @@ class ModsPage(QWidget):
             entry["failed"] = True
             entry["done"] = False
             text = self._friendly_error(str(exc))
+            self._card_failures[self._record_key(record)] = text
             logger.warning("Ошибка установки «%s»: %s", record.name, exc)
             self._notify(f"Ошибка установки: {text}", ms=12000)
             if self._downloads_panel is not None:
@@ -1855,6 +1884,7 @@ class ModsPage(QWidget):
                     "В архиве нет .vpk — это не мод Deadlock или файл "
                     "скачался не полностью."
                 )
+            self._card_failures[self._record_key(record)] = reason
             if self._downloads_panel is not None:
                 self._downloads_panel.fail(
                     token,
@@ -1877,6 +1907,8 @@ class ModsPage(QWidget):
                 f"Мод установлен, но addons не включён в gameinfo.gi: {exc}"
             )
             self._error_label.show()
+            entry["install_notice"] = "Установлен · требуется ремонт папки"
+            self._batch_failed = True
         else:
             if fixed:
                 names += " · addons включён в gameinfo.gi"
@@ -1886,9 +1918,6 @@ class ModsPage(QWidget):
         )
         self._mark_installed(record.mod_id)
         self.installed_changed.emit()
-        if self._settings.launch_after_install and not self._collection_running and len(self._downloads) == 1 and not self._profile_workers:
-            if self._mods.mods_search_path_enabled():
-                steam.launch_game()
 
     def _notify(self, text: str, ms: int = 8000) -> None:
         """Ненавязчивое сообщение внизу каталога (не блокирует интерфейс)."""
@@ -1914,6 +1943,7 @@ class ModsPage(QWidget):
         }
         for card in list(self._cards) + list(self._fav_cards.values()):
             card.set_installed(card.record.mod_id in installed_ids)
+        self._sync_download_cards()
 
     # ------------------------------------------- ссылки «в 1 клик» (mmdl://)
     def handle_mmdl_url(self, url: str) -> bool:
@@ -1963,20 +1993,18 @@ class ModsPage(QWidget):
     # ------------------------------------------------------------- остановка
     def shutdown(self) -> None:
         """Останавливает фоновые операции при выходе из приложения."""
-        self._pending_choose.clear()
+        self._closing = True
         self._collection_queue.clear()
         self._collection_running = False
         for entry in self._downloads.values():
             worker = entry.get("worker")
-            if worker is not None:
+            if worker is not None and isinstance(worker, DownloadWorker):
                 worker.cancel()
         workers = [
             self._loader,
             self._search_worker,
             self._categories_worker,
             self._heroes_worker,
-            *self._profile_workers.values(),
-            *self._collection_workers,
             *(entry.get("worker") for entry in self._downloads.values()),
         ]
         for worker in workers:

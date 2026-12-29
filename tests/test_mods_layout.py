@@ -373,7 +373,8 @@ class ModsLayoutTests(unittest.TestCase):
             Qt.ScrollBarPolicy.ScrollBarAlwaysOff,
         )
         self.assertGreaterEqual(dialog.minimumHeight(), 260)
-        self.assertEqual(listing.item(0).toolTip(), files[0].name)
+        self.assertTrue(listing.item(0).toolTip().startswith(files[0].name))
+        self.assertIn("Совместимость", listing.item(0).toolTip())
         # Невидимые точки переноса дают Qt возможность разорвать длинное имя.
         self.assertIn("\u200b", listing.item(0).text())
         dialog.show()

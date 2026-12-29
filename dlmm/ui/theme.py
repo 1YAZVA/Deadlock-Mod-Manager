@@ -131,18 +131,38 @@ QPushButton#navBig { text-align: center; padding: 12px; font-size: 14px;
 QFrame#filterPanel, QWidget#filterPanel {
     background: {CARD}; border: 1px solid {BORDER}; border-radius: 12px; }
 QFrame#downloadsPanel {
-    background: {SIDEBAR}; border-top: 1px solid {BORDER}; }
-QLabel#downloadsTitle { color: {ACCENT}; font-weight: 700; font-size: 13px; }
+    background: {SIDEBAR}; border-top: 1px solid {ACCENT_DARK}; }
+QLabel#downloadsTitle { font-family: "Unbounded", "Golos Text", sans-serif;
+    color: {ACCENT_PALE}; font-weight: 700; font-size: 13px; }
+QLabel#downloadsCounts { color: {TEXT}; font-size: 12px; }
+QLabel#downloadsLive { color: {ACCENT_LIGHT}; font-size: 12px; }
 QFrame#downloadRow {
-    background: {CARD}; border: 1px solid {BORDER}; border-radius: 8px; }
-QLabel#downloadName { color: {TEXT}; font-weight: 600; }
-QLabel#downloadStatus { color: {DIM}; font-size: 11px; }
-QLabel#downloadOk { color: {OK}; font-size: 11px; }
-QLabel#downloadError { color: {DANGER}; font-size: 11px; }
-QPushButton#downloadAction { background: transparent; border: none;
-    color: {DIM}; padding: 2px 6px; font-size: 11px; }
-QPushButton#downloadAction:hover { color: {ACCENT}; }
-QPushButton#downloadAction:disabled { color: {BORDER}; }
+    background: {CARD}; border: 1px solid {BORDER}; border-radius: 9px; }
+QFrame#downloadRow[state="active"] {
+    background: qlineargradient(x1:0, y1:0, x2:1, y2:1, stop:0 {CARD_A}, stop:1 {SIDEBAR});
+    border-color: {ACCENT_DARK}; }
+QFrame#downloadRow[state="failed"] { border-color: rgba(208, 106, 90, 0.55); }
+QLabel#downloadName { color: {TEXT}; font-weight: 600; font-size: 13px; }
+QLabel#downloadState { color: {DIM}; background: {BG}; border: 1px solid {BORDER};
+    border-radius: 6px; padding: 3px 7px; font-size: 11px; font-weight: 600; }
+QLabel#downloadState[state="active"] { color: {ACCENT_PALE}; border-color: {ACCENT_DARK};
+    background: rgba(200, 169, 106, 0.10); }
+QLabel#downloadState[state="done"] { color: {OK}; }
+QLabel#downloadState[state="failed"] { color: {DANGER}; }
+QLabel#downloadStatus { color: {DIM}; font-size: 12px; }
+QLabel#downloadOk { color: {OK}; font-size: 12px; }
+QLabel#downloadError { color: {DANGER}; font-size: 12px; }
+QPushButton#downloadAction { background: transparent; border: 1px solid {BORDER};
+    color: {DIM}; padding: 4px 8px; font-size: 11px; border-radius: 6px; }
+QPushButton#downloadAction:hover, QPushButton#downloadAction:focus {
+    color: {ACCENT_PALE}; border-color: {ACCENT}; }
+QPushButton#downloadAction:disabled { color: {DIM}; border-color: {BORDER}; }
+QPushButton#downloadCollapse { background: {CARD_HOVER}; border: 1px solid {ACCENT_DARK};
+    color: {ACCENT_PALE}; padding: 5px 10px; font-size: 12px; font-weight: 600; border-radius: 7px; }
+QPushButton#downloadCollapse:hover, QPushButton#downloadCollapse:focus { border-color: {ACCENT_PALE}; }
+QProgressBar#modDownloadProgress { background: {BG}; border: 1px solid {BORDER};
+    border-radius: 6px; height: 15px; text-align: center; color: {TEXT}; font-weight: 600; font-size: 10px; }
+QProgressBar#modDownloadProgress::chunk { background: {ACCENT_DARK}; border-radius: 5px; }
 QFrame#updateBanner, QWidget#updateBanner {
     background: qlineargradient(x1:0, y1:0, x2:1, y2:0,
         stop:0 rgba(200, 169, 106, 0.16), stop:1 rgba(200, 169, 106, 0.05));
@@ -166,9 +186,12 @@ QPushButton#chip:hover { border-color: {ACCENT}; color: {TEXT}; }
 QPushButton#chip:checked { background: rgba(200, 169, 106, 0.16);
     border-color: {ACCENT}; color: {ACCENT_PALE}; font-weight: 600; }
 QPushButton#chip:disabled { color: {DIM}; border-color: {BORDER}; }
-QPushButton#heroToggle { background: transparent; border: none;
-    color: {DIM}; text-align: left; padding: 4px 2px; font-size: 12px; }
-QPushButton#heroToggle:hover { color: {ACCENT}; }
+QPushButton#heroToggle { background: {CARD_HOVER}; border: 1px solid {ACCENT_DARK};
+    border-radius: 8px; color: {ACCENT_PALE}; text-align: left; padding: 8px 11px;
+    font-size: 13px; font-weight: 600; }
+QPushButton#heroToggle:hover, QPushButton#heroToggle:focus {
+    border-color: {ACCENT_PALE}; background: rgba(200, 169, 106, 0.13); }
+QPushButton#heroToggle:checked { border-color: {ACCENT}; color: {ACCENT_LIGHT}; }
 QLabel#badge { background: rgba(200, 169, 106, 0.14); color: {ACCENT};
     border: 1px solid rgba(200, 169, 106, 0.35); border-radius: 9px;
     padding: 2px 8px; font-size: 10px; font-weight: 600; }
