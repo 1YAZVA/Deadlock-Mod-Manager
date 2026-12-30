@@ -253,7 +253,11 @@ class ModsPage(QWidget):
         fl.setContentsMargins(10, 7, 10, 8)
         fl.setSpacing(5)
 
-        sort_row = FlowLayout(h_spacing=6, v_spacing=4)
+        # Держим Python-layout у собственного QWidget. Вложенный напрямую
+        # кастомный QLayout может быть удалён Qt раньше Python wrapper.
+        self._sort_holder = QWidget(filters)
+        self._sort_flow = FlowLayout(self._sort_holder, h_spacing=6, v_spacing=4)
+        sort_row = self._sort_flow
         for label, alias in MOD_SORTS:
             btn = QPushButton(label)
             btn.setObjectName("tab")
@@ -277,9 +281,11 @@ class ModsPage(QWidget):
         self._reset_btn.clicked.connect(self._reset_filters)
         self._reset_btn.hide()
         sort_row.addWidget(self._reset_btn)
-        fl.addLayout(sort_row)
+        fl.addWidget(self._sort_holder)
 
-        category_flow = FlowLayout(h_spacing=5, v_spacing=4)
+        self._category_holder = QWidget(filters)
+        self._category_flow = FlowLayout(self._category_holder, h_spacing=5, v_spacing=4)
+        category_flow = self._category_flow
         for label, _name, cat_id in MOD_CATEGORIES:
             btn = QPushButton(label)
             btn.setObjectName("chip")
@@ -298,7 +304,6 @@ class ModsPage(QWidget):
         self._audio_btn.clicked.connect(lambda: self._set_category(_AUDIO_ID))
         self._category_buttons[_AUDIO_ID] = self._audio_btn
         category_flow.addWidget(self._audio_btn)
-        fl.addLayout(category_flow)
 
         self._hero_toggle = QPushButton("Выбрать героя  ▾")
         self._hero_toggle.setObjectName("heroToggle")
@@ -307,6 +312,7 @@ class ModsPage(QWidget):
         self._hero_toggle.setCursor(Qt.CursorShape.PointingHandCursor)
         self._hero_toggle.clicked.connect(self._toggle_heroes)
         category_flow.addWidget(self._hero_toggle)
+        fl.addWidget(self._category_holder)
 
         self._hero_panel = QWidget()
         hero_panel_layout = QVBoxLayout(self._hero_panel)

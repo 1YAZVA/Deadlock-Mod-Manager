@@ -71,6 +71,8 @@ class FlowLayout(QLayout):
     def minimumSize(self) -> QSize:  # noqa: N802 (Qt API)
         size = QSize()
         for item in self._items:
+            if item.isEmpty():
+                continue
             size = size.expandedTo(item.minimumSize())
         margins = self.contentsMargins()
         size += QSize(
@@ -87,7 +89,11 @@ class FlowLayout(QLayout):
         y = effective.y()
         line_height = 0
         for item in self._items:
-            hint = item.sizeHint()
+            # Hidden filter chips (e.g. Reset / Hero when Audio is selected)
+            # have no geometry. Do not feed invalid/empty hints into Qt.
+            if item.isEmpty():
+                continue
+            hint = item.sizeHint().expandedTo(QSize(0, 0))
             next_x = x + hint.width() + self._h_spacing
             if next_x - self._h_spacing > effective.right() and line_height > 0:
                 x = effective.x()
