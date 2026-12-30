@@ -71,6 +71,17 @@ class CatalogueLoadingTests(unittest.TestCase):
             QTest.qWait(20)
         self.assertTrue(cond())
 
+    def test_shutdown_stops_delayed_category_worker(self):
+        # The old 450 ms singleShot could start a new QThread after shutdown,
+        # directly before deferred destruction of the page on Windows.
+        self.page.shutdown()
+        self.page._load_categories()
+        QTest.qWait(550)
+        self.assertEqual(self.client.get_categories.call_count, 0)
+        self.assertIsNone(self.page._categories_worker)
+        self.assertFalse(self.page._initial_catalog_timer.isActive())
+        self.assertFalse(self.page._categories_timer.isActive())
+
     def test_slow_initial_load_never_blank_then_shows_cards(self):
         self.release.clear()
         def request(*args, **kwargs):

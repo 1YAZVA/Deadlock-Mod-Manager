@@ -6,7 +6,7 @@ import logging
 import time
 from pathlib import Path
 
-from PyQt6.QtCore import QEvent, QRect, QSize, Qt, QTimer, QUrl, pyqtSignal
+from PyQt6.QtCore import QEvent, QRect, QSize, Qt, QThread, QTimer, QUrl, pyqtSignal
 from PyQt6.QtGui import QPixmap
 from PyQt6.QtNetwork import (
     QNetworkAccessManager,
@@ -445,8 +445,21 @@ class ModsPage(QWidget):
         self._sync_filter_buttons()
 
         # первая загрузка — чуть позже показа окна, чтобы UI отрисовался
-        QTimer.singleShot(150, self._initial_catalog_load)
-        QTimer.singleShot(450, self._load_categories)
+        self._initial_catalog_timer = QTimer(self)
+        self._initial_catalog_timer.setSingleShot(True)
+        self._initial_catalog_timer.timeout.connect(self._initial_catalog_load)
+        self._initial_catalog_timer.start(150)
+        self._categories_timer = QTimer(self)
+        self._categories_timer.setSingleShot(True)
+        self._categories_timer.timeout.connect(self._load_categories)
+        self._categories_timer.start(450)
+
+    @staticmethod
+    def _retire_worker(worker: QThread) -> None:
+        # Qt emits finished just before native thread teardown is complete.
+        # Synchronize before scheduling destruction, especially on Windows.
+        worker.wait()
+        worker.deleteLater()
 
     # ------------------------------------------------------------- каталог
     def _initial_catalog_load(self) -> None:
@@ -624,16 +637,18 @@ class ModsPage(QWidget):
             )
 
     def _load_categories(self) -> None:
-        if self._categories_worker is not None:
+        if self._closing or self._categories_worker is not None:
             return
         worker = ApiWorker(self._client.get_categories, parent=self)
         self._categories_worker = worker
         worker.ok.connect(self._on_categories)
         worker.err.connect(lambda _msg: None)  # счётчики — необязательный бонус
-        worker.finished.connect(self._on_categories_finished)
+        worker.finished.connect(self._on_categories_finished, Qt.ConnectionType.QueuedConnection)
         worker.start()
 
     def _on_categories(self, categories: list) -> None:
+        if self._closing:
+            return
         counts = {
             category.cat_id: category.count
             for category in categories
@@ -646,7 +661,7 @@ class ModsPage(QWidget):
 
     def _on_categories_finished(self) -> None:
         if self._categories_worker is not None:
-            self._categories_worker.deleteLater()
+            self._retire_worker(self._categories_worker)
             self._categories_worker = None
 
     def _toggle_heroes(self) -> None:
@@ -674,7 +689,7 @@ class ModsPage(QWidget):
         self._heroes_worker = worker
         worker.ok.connect(self._on_heroes)
         worker.err.connect(self._on_heroes_error)
-        worker.finished.connect(self._on_heroes_finished)
+        worker.finished.connect(self._on_heroes_finished, Qt.ConnectionType.QueuedConnection)
         worker.start()
 
     def _on_heroes(self, heroes: list) -> None:
@@ -709,7 +724,7 @@ class ModsPage(QWidget):
 
     def _on_heroes_finished(self) -> None:
         if self._heroes_worker is not None:
-            self._heroes_worker.deleteLater()
+            self._retire_worker(self._heroes_worker)
             self._heroes_worker = None
         self._hero_retry.setText("Повторить" if self._hero_state == "error" else "Обновить список")
         self._hero_retry.setEnabled(not self._closing)
@@ -771,6 +786,8 @@ class ModsPage(QWidget):
     # -------------------------------------------------------------- поиск
     def _start_search(self) -> None:
         """Ищет по всему каталогу GameBanana (кнопка «Найти» / Enter)."""
+        if self._closing:
+            return
         query = self._search.text().strip()
         if len(query) < 2:
             self._error_label.setText("Введите хотя бы 2 символа для поиска.")
@@ -809,6 +826,8 @@ class ModsPage(QWidget):
         self._fetch()
 
     def _run_pending_search(self) -> None:
+        if self._closing:
+            return
         query = self._pending_search
         if query is None:
             return
@@ -844,7 +863,7 @@ class ModsPage(QWidget):
         )
         self._loader.got.connect(self._on_loaded)
         self._loader.err.connect(self._on_error)
-        self._loader.finished.connect(self._on_loader_finished)
+        self._loader.finished.connect(self._on_loader_finished, Qt.ConnectionType.QueuedConnection)
         self._loader.start()
 
     def _fetch_search(self) -> None:
@@ -864,12 +883,12 @@ class ModsPage(QWidget):
         )
         self._search_worker.got.connect(self._on_search_loaded)
         self._search_worker.err.connect(self._on_error)
-        self._search_worker.finished.connect(self._on_search_finished)
+        self._search_worker.finished.connect(self._on_search_finished, Qt.ConnectionType.QueuedConnection)
         self._search_worker.start()
 
     def _on_search_finished(self) -> None:
         if self._search_worker is not None:
-            self._search_worker.deleteLater()
+            self._retire_worker(self._search_worker)
             self._search_worker = None
         if self._pending_refresh:
             self._pending_refresh = False
@@ -880,6 +899,8 @@ class ModsPage(QWidget):
             QTimer.singleShot(0, self._autoload_if_needed)
 
     def _on_search_loaded(self, records: list, total: int) -> None:
+        if self._closing:
+            return
         self._search_page += 1
         self._total = total
         if not records:
@@ -893,7 +914,7 @@ class ModsPage(QWidget):
 
     def _on_loader_finished(self) -> None:
         if self._loader is not None:
-            self._loader.deleteLater()
+            self._retire_worker(self._loader)
             self._loader = None
         if self._pending_refresh:
             self._pending_refresh = False
@@ -995,6 +1016,8 @@ class ModsPage(QWidget):
         self._update_catalog_state()
 
     def _on_loaded(self, records: list, next_page: int, total: int) -> None:
+        if self._closing:
+            return
         self._page = next_page - 1
         self._total = total
         previous = len(self._cards)
@@ -1005,6 +1028,8 @@ class ModsPage(QWidget):
         self._set_busy(False)
 
     def _on_error(self, message: str) -> None:
+        if self._closing:
+            return
         self._catalog_error = self._friendly_error(message)
         self._set_busy(False)
         self._error_label.hide()
@@ -1092,6 +1117,8 @@ class ModsPage(QWidget):
         dialog.setWindowModality(Qt.WindowModality.WindowModal)
 
         def fetch():
+            if self._closing:
+                return
             dialog.loading()
             fn = (self._client.get_sound_profile if record.model.casefold() == "sound"
                   else self._client.get_mod_profile)
@@ -1099,7 +1126,7 @@ class ModsPage(QWidget):
             self._detail_workers.add(worker)
             worker.ok.connect(dialog.set_profile)
             worker.err.connect(dialog.set_error)
-            worker.finished.connect(lambda w=worker: self._detail_finished(w))
+            worker.finished.connect(lambda w=worker: self._detail_finished(w), Qt.ConnectionType.QueuedConnection)
             worker.start()
 
         dialog.retry_requested.connect(fetch)
@@ -1107,8 +1134,8 @@ class ModsPage(QWidget):
         fetch()
 
     def _detail_finished(self, worker: ApiWorker) -> None:
+        self._retire_worker(worker)
         self._detail_workers.discard(worker)
-        worker.deleteLater()
 
     def _on_favorite_toggled(self, record: ModRecord, favorite: bool) -> None:
         items = [
@@ -1455,7 +1482,7 @@ class ModsPage(QWidget):
         entry["worker"] = worker
         worker.ok.connect(lambda result, t=token: self._on_queued_profile(t, result))
         worker.err.connect(lambda message, t=token: self._on_queued_profile_error(t, message))
-        worker.finished.connect(lambda t=token, w=worker: self._on_queued_profile_finished(t, w))
+        worker.finished.connect(lambda t=token, w=worker: self._on_queued_profile_finished(t, w), Qt.ConnectionType.QueuedConnection)
         worker.start()
 
     def _on_queued_profile(self, token: int, profile: dict) -> None:
@@ -1514,7 +1541,7 @@ class ModsPage(QWidget):
 
     def _on_queued_profile_finished(self, token: int, worker) -> None:
         entry = self._downloads.get(token)
-        worker.deleteLater()
+        self._retire_worker(worker)
         if not entry:
             return
         entry["worker"] = None
@@ -1883,7 +1910,7 @@ class ModsPage(QWidget):
         worker.progress.connect(lambda done, total, t=token: self._on_download_progress(t, done, total))
         worker.done.connect(lambda path, t=token: self._on_downloaded(t, path))
         worker.err.connect(lambda message, t=token: self._on_download_error(t, message))
-        worker.finished.connect(lambda t=token: self._on_download_finished(t))
+        worker.finished.connect(lambda t=token: self._on_download_finished(t), Qt.ConnectionType.QueuedConnection)
         self._sync_download_cards()
         worker.start()
 
@@ -1995,7 +2022,7 @@ class ModsPage(QWidget):
             return
         worker = entry.get("worker")
         if worker is not None:
-            worker.deleteLater()
+            self._retire_worker(worker)
         if self._active_download == token:
             self._active_download = None
         self._batch_success |= bool(entry.get("done") and not entry.get("failed") and not entry.get("cancelled"))
@@ -2210,25 +2237,26 @@ class ModsPage(QWidget):
     def shutdown(self) -> None:
         """Останавливает фоновые операции при выходе из приложения."""
         self._closing = True
+        self._initial_catalog_timer.stop()
+        self._categories_timer.stop()
+        self._relayout_timer.stop()
+        self._pending_refresh = False
+        self._pending_search = None
         self._collection_queue.clear()
         self._collection_running = False
         for entry in self._downloads.values():
             worker = entry.get("worker")
             if worker is not None and isinstance(worker, DownloadWorker):
                 worker.cancel()
-        workers = [
-            self._loader,
-            self._search_worker,
-            self._categories_worker,
-            self._heroes_worker,
-            *self._detail_workers,
-            *(entry.get("worker") for entry in self._downloads.values()),
-        ]
+        # Дожидаемся всех дочерних потоков, даже тех, чьи finished-сигналы
+        # уже поставлены в очередь и ссылки на текущие запросы были сняты.
+        workers = self.findChildren(QThread)
         for worker in workers:
-            if worker is None or not worker.isRunning():
-                continue
-            worker.wait(5000)
-            if worker.isRunning():
+            if isinstance(worker, DownloadWorker):
+                worker.cancel()
+            worker.requestInterruption()
+        for worker in workers:
+            if not worker.wait(5000):
                 worker.terminate()
-                worker.wait(1000)
+                worker.wait()
         self._nam.clearAccessCache()

@@ -549,16 +549,23 @@ class ModsLayoutTests(unittest.TestCase):
 
         class _FakeWorker:
             was_cancelled = True
+            waited = False
+            deleted = False
+
+            def wait(self) -> bool:
+                self.waited = True
+                return True
 
             def deleteLater(self) -> None:
-                pass
+                self.deleted = True
 
+        worker = _FakeWorker()
         panel = DownloadsPanel()
         self.page.set_downloads_panel(panel)
         token = 7
         panel.start(token, "Звук")
         self.page._downloads[token] = {
-            "worker": _FakeWorker(),
+            "worker": worker,
             "ctx": (
                 ModRecord(mod_id=1, name="Звук", model="Sound"),
                 {},
@@ -572,6 +579,8 @@ class ModsLayoutTests(unittest.TestCase):
         self.page._on_download_finished(token)
 
         self.assertEqual(panel._rows[token]._state, "cancelled")
+        self.assertTrue(worker.waited)
+        self.assertTrue(worker.deleted)
         self.assertNotIn(token, self.page._downloads)
         self.page.set_downloads_panel(None)
         panel.deleteLater()
