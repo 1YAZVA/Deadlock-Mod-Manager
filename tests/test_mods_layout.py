@@ -8,7 +8,7 @@ import unittest
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 try:
-    from PyQt6.QtCore import QEventLoop, QTimer
+    from PyQt6.QtCore import QEventLoop, QTimer, QCoreApplication, QEvent
     from PyQt6.QtWidgets import QApplication
 except ImportError:  # pragma: no cover — PyQt6 не установлен
     QApplication = None  # type: ignore[assignment]
@@ -47,8 +47,10 @@ class ModsLayoutTests(unittest.TestCase):
         ]
 
     def tearDown(self) -> None:
+        self.page.shutdown()
         self.page.close()
         self.page.deleteLater()
+        QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
         self._page_module.ModsPage.refresh = self._orig_refresh
         self._page_module.ModsPage._load_categories = self._orig_categories
 

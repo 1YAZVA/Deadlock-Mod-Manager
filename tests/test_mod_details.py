@@ -5,7 +5,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PyQt6.QtWidgets import QApplication
 from PyQt6.QtTest import QTest
-from PyQt6.QtCore import Qt
+from PyQt6.QtCore import Qt, QCoreApplication, QEvent
 from dlmm.api.gamebanana import (GameBananaClient, ModRecord, ModFile, canonical_profile_url,
                                   preview_image_urls, preview_thumbnail_urls)
 from dlmm.ui.mod_details import ModDetailsPage, plain_description
@@ -65,6 +65,8 @@ class ModDetailTests(unittest.TestCase):
             self.assertEqual(len(dialog._images), 3)
             self.assertFalse(dialog.image.pixmap().isNull())
         dialog.close()
+        dialog.deleteLater()
+        QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
 
     def test_short_update_translation_enriches_only_history(self):
         page = ModDetailsPage(ModRecord(42, "A"))
@@ -88,6 +90,8 @@ class ModDetailTests(unittest.TestCase):
             self.assertTrue(any(label.text() == "Исправлена камера"
                                 for label in page.update_cards.findChildren(QLabel)))
         page.close()
+        page.deleteLater()
+        QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
 
     def test_card_actions_and_dialog(self):
         record = ModRecord(42, "A", model="Sound")
@@ -100,6 +104,9 @@ class ModDetailTests(unittest.TestCase):
             page = ModDetailsPage(record)
             page.source.click()
             self.assertEqual(open_url.call_args.args[0].toString(), "https://gamebanana.com/sounds/42")
+            page.close()
+            page.deleteLater()
+            QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
         dialog = ModDetailsPage(record)
         favorites = []
         dialog.favorite_requested.connect(lambda r, checked: favorites.append((r, checked)))
@@ -153,7 +160,11 @@ class ModDetailTests(unittest.TestCase):
             dialog.set_error("Network down")
             self.assertIn("Не удалось", dialog.status.text())
         dialog.close()
+        dialog.deleteLater()
+        QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
         card.close()
+        card.deleteLater()
+        QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
 
 
 if __name__ == "__main__":

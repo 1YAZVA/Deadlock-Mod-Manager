@@ -1,5 +1,6 @@
 """Public description translation: no UI/network dependency in unit tests."""
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from pathlib import Path
 import sqlite3
 import tempfile
@@ -74,7 +75,7 @@ class TranslationTests(unittest.TestCase):
         self.assertEqual(self.get.call_count, 1)
         self.assertEqual(self.translate("First sentence modified."), "Перевод")
         self.assertEqual(self.get.call_count, 2)
-        with sqlite3.connect(self.path) as db:
+        with closing(sqlite3.connect(self.path)) as db:
             rows = db.execute("SELECT key, translated FROM translations").fetchall()
         self.assertEqual(len(rows), 2)
         self.assertTrue(all(len(key) == 64 and text == "Перевод" for key, text in rows))
@@ -83,7 +84,7 @@ class TranslationTests(unittest.TestCase):
     def test_bounded_cache(self):
         with patch.object(tr, "MAX_CACHE_ENTRIES", 2):
             self.batch(["First", "Second", "Third"])
-            with sqlite3.connect(self.path) as db:
+            with closing(sqlite3.connect(self.path)) as db:
                 self.assertEqual(db.execute("SELECT count(*) FROM translations").fetchone()[0], 2)
             # Oldest evicted, newest persists.
             self.translate("Third")
