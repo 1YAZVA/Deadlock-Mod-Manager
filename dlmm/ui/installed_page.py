@@ -86,6 +86,15 @@ class ModSwitch(QAbstractButton):
 class _Preview(QLabel):
     """Вписывает картинку в карточку, обрезая края, а не растягивая героев."""
 
+    clicked = pyqtSignal()
+
+    def mouseReleaseEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton and self.rect().contains(event.position().toPoint()):
+            self.clicked.emit()
+            event.accept()
+        else:
+            super().mouseReleaseEvent(event)
+
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
         self._source = QPixmap()
@@ -204,10 +213,8 @@ class InstalledCard(QFrame):
                                author=mod.author, category=mod.category,
                                preview_url=mod.preview_url, version=mod.source_version)
             if canonical_profile_url(record):
-                self.details_btn = QPushButton("Подробнее")
-                self.details_btn.setToolTip("Описание и скриншоты мода на GameBanana")
-                self.details_btn.clicked.connect(lambda: self.details_requested.emit(record))
-                action_layout.addWidget(self.details_btn)
+                self.preview.setCursor(Qt.CursorShape.PointingHandCursor)
+                self.preview.clicked.connect(lambda: self.details_requested.emit(record))
         layout.addWidget(actions, 0, Qt.AlignmentFlag.AlignVCenter)
 
     def set_row_width(self, width: int) -> None:

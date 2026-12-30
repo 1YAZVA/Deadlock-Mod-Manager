@@ -112,6 +112,7 @@ class ModFile:
     analysis_result: str = ""
     av_state: str = ""
     av_result: str = ""
+    description: str = ""
 
     def check_label(self) -> str:
         """Состояние проверки самого файла, не совместимость с игрой."""
@@ -187,11 +188,12 @@ def preview_image_urls(media: dict | None) -> list[str]:
     for image in media.get("_aImages") or []:
         if not isinstance(image, dict):
             continue
-        url = first_image_url({"_aImages": [image]})
+        base = str(image.get("_sBaseUrl") or "").rstrip("/")
+        # On the product page use the original file, never the 530px catalog thumbnail.
+        file_name = image.get("_sFile") or image.get("_sFile800") or image.get("_sFile530")
+        url = f"{base}/{file_name}" if base and file_name else ""
         if is_preview_image_url(url) and url not in result:
             result.append(url)
-        if len(result) >= 5:
-            break
     return result
 
 
@@ -585,6 +587,7 @@ class GameBananaClient:
                     analysis_result=str(raw.get("_sAnalysisResult") or ""),
                     av_state=str(raw.get("_sAvState") or ""),
                     av_result=str(raw.get("_sAvResult") or ""),
+                    description=str(raw.get("_sDescription") or ""),
                 )
             )
         description = str(
@@ -599,6 +602,19 @@ class GameBananaClient:
             "name": str(data.get("_sName") or ""),
             "author": str((data.get("_aSubmitter") or {}).get("_sName") or ""),
             "description": description,
+            "license": str(data.get("_sLicense") or ""),
+            "downloads": int(data.get("_nDownloadCount") or 0),
+            "category": " / ".join(dict.fromkeys(str(c.get("_sName")) for c in
+                (data.get("_aSuperCategory"), data.get("_aCategory"))
+                if isinstance(c, dict) and c.get("_sName"))),
+            "tags": tuple(str(t) for t in (data.get("_aTags") or ()) if isinstance(t, str)),
+            "credits": tuple(str(a.get("_sName")) for group in (data.get("_aCredits") or ())
+                if isinstance(group, dict) for a in (group.get("_aAuthors") or ())
+                if isinstance(a, dict) and a.get("_sName")),
+            "likes": int(data.get("_nLikeCount") or 0),
+            "views": int(data.get("_nViewCount") or 0),
+            "date_added": int(data.get("_tsDateAdded") or 0),
+            "date_modified": int(data.get("_tsDateModified") or 0),
             "version": str(data.get("_sVersion") or ""),
             "obsolete": data.get("_bIsObsolete") if isinstance(data.get("_bIsObsolete"), bool) else None,
             "profile_url": str(data.get("_sProfileUrl") or ""),

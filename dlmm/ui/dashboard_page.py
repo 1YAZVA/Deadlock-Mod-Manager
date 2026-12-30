@@ -159,6 +159,7 @@ class _Cover(QWidget):
     """Целый кадр на мягком фоне из той же обложки, без потери исходных краёв."""
 
     image_changed = pyqtSignal()
+    clicked = pyqtSignal()
 
     def __init__(self, height: int = 128, parent=None, *, max_height: int = 240) -> None:
         super().__init__(parent)
@@ -170,6 +171,23 @@ class _Cover(QWidget):
         self.setFixedHeight(height)
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         self.setAccessibleName("Обложка мода")
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        self.setToolTip("Открыть страницу мода")
+
+    def mouseReleaseEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton and self.rect().contains(event.position().toPoint()):
+            self.clicked.emit()
+            event.accept()
+        else:
+            super().mouseReleaseEvent(event)
+
+    def keyPressEvent(self, event):
+        if event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter, Qt.Key.Key_Space):
+            self.clicked.emit()
+            event.accept()
+        else:
+            super().keyPressEvent(event)
 
     def set_record(self, record: ModRecord) -> None:
         self._pixmap = QPixmap()
@@ -289,6 +307,7 @@ class _DashCard(QFrame):
         root.setSpacing(5)
         self.cover = _Cover(112, max_height=165)
         self.cover.set_record(record)
+        self.cover.clicked.connect(lambda: self.details_requested.emit(self.record))
         root.addWidget(self.cover)
         name = _Text(record.name, "dashboardCardName")
         name.setFixedHeight(36)
@@ -308,10 +327,6 @@ class _DashCard(QFrame):
             self.metrics.setToolTip("Устаревший по данным GameBanana; проверьте совместимость")
             self.metrics.setObjectName("warn")
         root.addWidget(self.metrics)
-        self.details = QPushButton("Подробнее")
-        self.details.setObjectName("dashboardCardAction")
-        self.details.clicked.connect(lambda: self.details_requested.emit(record))
-        row.addWidget(self.details, 1)
         self.action = QPushButton("Установить")
         self.action.setObjectName("dashboardCardAction")
         self.action.setAccessibleName("Установить мод: " + record.name)
@@ -379,15 +394,11 @@ class _Featured(QFrame):
         actions.addWidget(self.catalog)
         self.catalog.hide()
         col.addLayout(actions)
-        self.details = QPushButton("Подробнее о моде")
-        self.details.setObjectName("dashboardHeroCatalog")
-        self.details.clicked.connect(self._details)
-        self.details.hide()
-        col.addWidget(self.details)
         col.addStretch(1)
         self.body.addWidget(self.text, 4)
         self.cover = _Cover(194, max_height=340)
         self.cover.image_changed.connect(self.update)
+        self.cover.clicked.connect(self._details)
         self.cover.hide()
         self.body.addWidget(self.cover, 6)
         root.addLayout(self.body)
@@ -449,6 +460,13 @@ class _Featured(QFrame):
         else:
             self.install_requested.emit(self.record)
 
+    def mouseReleaseEvent(self, event):
+        if self.record is not None and event.button() == Qt.MouseButton.LeftButton:
+            self._details()
+            event.accept()
+        else:
+            super().mouseReleaseEvent(event)
+
     def _details(self) -> None:
         if self.record is not None:
             self.details_requested.emit(self.record)
@@ -458,7 +476,6 @@ class _Featured(QFrame):
         if record is None:
             self.cover.hide()
             self.catalog.hide()
-            self.details.hide()
             self.metrics.hide()
             self.name.full(message)
             self.meta.full("Подборка по данным GameBanana")
@@ -470,7 +487,6 @@ class _Featured(QFrame):
             return
         self.cover.show()
         self.catalog.show()
-        self.details.show()
         self.cover.set_record(record)
         self.name.full(record.name)
         self.meta.full(f"{record.category or 'Мод'}  ·  Автор: {record.author or 'неизвестен'}")
@@ -948,6 +964,9 @@ class DashboardPage(QWidget):
 
     def showEvent(self, event) -> None:  # noqa: N802 (Qt API)
         super().showEvent(event)
+        if getattr(self, "_preserve_next_show", False):
+            self._preserve_next_show = False
+            return
         if self._last_fetch is None or time.monotonic() - self._last_fetch >= _STALE_SECONDS:
             self.refresh()
 

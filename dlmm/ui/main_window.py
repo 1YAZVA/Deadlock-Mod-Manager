@@ -42,10 +42,12 @@ from dlmm.ui.mod_updates_page import ModUpdatesPage
 from dlmm.ui.diagnostics_page import DiagnosticsPage
 from dlmm.ui.installed_page import InstalledPage
 from dlmm.ui.mods_page import ModsPage
+from dlmm.ui.mod_details import ModDetailsPage
 from dlmm.ui.settings_page import SettingsPage
 from dlmm.ui.theme import ACCENT, DIM, ON_ACCENT
 from dlmm.ui.update_banner import UpdateBanner
 from dlmm.ui.workers import ApiWorker, GameSessionWatcher
+from dlmm.ui.window_chrome import WindowChrome
 
 logger = logging.getLogger("dlmm")
 
@@ -148,6 +150,9 @@ class MainWindow(QMainWindow):
         layout.addWidget(self._build_sidebar())
 
         self._stack = QStackedWidget()
+        self._detail_page = None
+        self._detail_origin = 0
+        self._detail_scroll = []
         self._mods_page = ModsPage(settings, client, mods)
         self._installed_page = InstalledPage(settings, mods, client)
         self._settings_page = SettingsPage(settings, client, mods)
@@ -163,8 +168,11 @@ class MainWindow(QMainWindow):
         self._installed_page.repair_requested.connect(self.repair_mods)
         self._installed_page.changed.connect(self._update_status)
         self._installed_page.changed.connect(self._on_installed_files_changed)
-        self._installed_page.details_requested.connect(self._mods_page._show_mod_details)
+        self._installed_page.details_requested.connect(self._open_mod_details)
+        self._mods_page.details_requested.connect(self._open_mod_details)
         self._mods_page.installed_changed.connect(self._update_status)
+        self._mods_page.installed_changed.connect(self._sync_detail_state)
+        self._installed_page.changed.connect(self._sync_detail_state)
         self._settings_page.saved.connect(self._on_settings_saved)
         self._settings_page.repair_requested.connect(self.repair_mods)
         self._settings_page.update_requested.connect(lambda: self._check_updates(manual=True))
@@ -178,7 +186,7 @@ class MainWindow(QMainWindow):
 
         self._dashboard_page.catalog_requested.connect(lambda: self._switch_page(0))
         self._dashboard_page.install_requested.connect(self._install_from_dashboard)
-        self._dashboard_page.details_requested.connect(self._mods_page._show_mod_details)
+        self._dashboard_page.details_requested.connect(self._open_mod_details)
         self._dashboard_page.profiles_requested.connect(lambda: self._switch_page(4))
         self._dashboard_page.updates_requested.connect(lambda: self._switch_page(5))
         self._dashboard_page.diagnostics_requested.connect(lambda: self._switch_page(6))
@@ -477,9 +485,11 @@ class MainWindow(QMainWindow):
         play_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         play_btn.clicked.connect(self.play_with_mods)
         row.addWidget(play_btn)
+        self._window_chrome = WindowChrome(self, toolbar, row, (title, self._game_mode_label))
         return toolbar
 
     def _switch_page(self, index: int) -> None:
+        self._discard_mod_details()
         self._stack.setCurrentIndex(index)
         for i, btn in zip(self._nav_indices, self._nav_buttons):
             btn.setChecked(i == index)
@@ -494,11 +504,66 @@ class MainWindow(QMainWindow):
         elif index == 6:
             self._diagnostics_page.refresh()
 
+    def _open_mod_details(self, record) -> None:
+        if self._detail_page is not None:
+            return
+        self._detail_origin = self._stack.currentIndex()
+        origin = self._stack.currentWidget()
+        self._detail_scroll = [(bar, bar.value()) for area in origin.findChildren(QScrollArea)
+                               for bar in (area.verticalScrollBar(), area.horizontalScrollBar())]
+        page = ModDetailsPage(record)
+        page.set_origin_label({0: "КАТАЛОГ", 1: "МОИ МОДЫ", 3: "ГЛАВНАЯ"}.get(self._detail_origin, ""))
+        self._detail_page = page
+        self._stack.addWidget(page)
+        page.back_requested.connect(self._back_from_mod_details)
+        page.retry_requested.connect(lambda: self._mods_page.load_mod_details(page))
+        page.install_requested.connect(self._install_from_details)
+        self._stack.setCurrentWidget(page)
+        self._sync_detail_state()
+        self._mods_page.load_mod_details(page)
+
+    def _discard_mod_details(self) -> None:
+        page = self._detail_page
+        if page is not None:
+            self._detail_page = None
+            self._stack.removeWidget(page)
+            page.deleteLater()
+
+    def _back_from_mod_details(self) -> None:
+        # Do not refresh or reconstruct the originating section; restore scroll
+        # positions as soon as the old page is displayed again.
+        if self._detail_page is None:
+            return
+        saved = self._detail_scroll
+        if self._detail_origin == 3:
+            self._dashboard_page._preserve_next_show = True
+        self._stack.setCurrentIndex(self._detail_origin)
+        self._discard_mod_details()
+        for bar, value in saved:
+            bar.setValue(value)
+        def restore():
+            for bar, value in saved:
+                try:
+                    bar.setValue(value)
+                except RuntimeError:
+                    pass
+        QTimer.singleShot(0, restore)
+
+    def _sync_detail_state(self) -> None:
+        if self._detail_page is not None:
+            self._detail_page.set_install_state(*self._mods_page.detail_install_state(self._detail_page.record))
+
+    def _install_from_details(self, record, file_id) -> None:
+        if not any(self._mods_page.detail_install_state(record)):
+            self._mods_page._request_profile(record, file_id)
+        self._sync_detail_state()
+
     def _refresh_dashboard_stats(self) -> None:
         self._dashboard_page.refresh_stats(self._queue_count, self._mod_updates_count)
 
     def _on_queue_changed(self, count: int) -> None:
         self._queue_count = count
+        self._sync_detail_state()
         self._refresh_dashboard_stats()
         if count == 0 and self._mod_updates_dirty:
             QTimer.singleShot(800, self._refresh_dirty_updates)
@@ -839,7 +904,8 @@ class MainWindow(QMainWindow):
 
     def _remember_window_size(self) -> None:
         try:
-            self._settings.window_size = [self.width(), self.height()]
+            normal = self.normalGeometry().size() if self.isMaximized() else self.size()
+            self._settings.window_size = [normal.width(), normal.height()]
             self._settings.save()
         except Exception:  # noqa: BLE001 — размер окна не должен мешать выходу
             pass

@@ -58,7 +58,6 @@ from dlmm.ui.widgets import (
     human_count,
     human_size,
 )
-from dlmm.ui.mod_details import ModDetailsDialog
 from dlmm.ui.workers import ApiWorker, CatalogLoader, DownloadWorker, SearchLoader
 
 _SKINS_ID = next(
@@ -127,6 +126,7 @@ class _WrappingItemDelegate(QStyledItemDelegate):
 class ModsPage(QWidget):
     """Каталог модов Deadlock с GameBanana (Game ID 20948)."""
 
+    details_requested = pyqtSignal(object)
     installed_changed = pyqtSignal()
     queue_changed = pyqtSignal(int)
 
@@ -1111,27 +1111,29 @@ class ModsPage(QWidget):
         self._update_counts()
 
     def _show_mod_details(self, record: ModRecord) -> None:
+        if not self._closing:
+            self.details_requested.emit(record)
+
+    def load_mod_details(self, page) -> None:
         if self._closing:
             return
-        dialog = ModDetailsDialog(record, self)
-        dialog.setWindowModality(Qt.WindowModality.WindowModal)
+        record = page.record
+        page.loading()
+        fn = (self._client.get_sound_profile if record.model.casefold() == "sound"
+              else self._client.get_mod_profile)
+        worker = ApiWorker(fn, record.mod_id, parent=self)
+        self._detail_workers.add(worker)
+        worker.ok.connect(page.set_profile)
+        worker.err.connect(page.set_error)
+        worker.finished.connect(lambda w=worker: self._detail_finished(w), Qt.ConnectionType.QueuedConnection)
+        worker.start()
 
-        def fetch():
-            if self._closing:
-                return
-            dialog.loading()
-            fn = (self._client.get_sound_profile if record.model.casefold() == "sound"
-                  else self._client.get_mod_profile)
-            worker = ApiWorker(fn, record.mod_id, parent=self)
-            self._detail_workers.add(worker)
-            worker.ok.connect(dialog.set_profile)
-            worker.err.connect(dialog.set_error)
-            worker.finished.connect(lambda w=worker: self._detail_finished(w), Qt.ConnectionType.QueuedConnection)
-            worker.start()
-
-        dialog.retry_requested.connect(fetch)
-        dialog.open()
-        fetch()
+    def detail_install_state(self, record: ModRecord) -> tuple[bool, bool]:
+        key = self._record_key(record)
+        installed = key in {(str(getattr(m, "model", "Mod")).casefold(), m.mod_id)
+                            for m in self._mods.list_installed()}
+        queued = any(self._record_key(e["ctx"][0]) == key for e in self._downloads.values())
+        return installed, queued
 
     def _detail_finished(self, worker: ApiWorker) -> None:
         self._retire_worker(worker)

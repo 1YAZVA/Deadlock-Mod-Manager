@@ -133,6 +133,30 @@ def open_mod_source(record: ModRecord, parent: QWidget | None = None) -> None:
         QMessageBox.warning(parent, "GameBanana", "Не удалось открыть страницу мода в браузере.")
 
 
+class ClickableLabel(QLabel):
+    clicked = pyqtSignal()
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        self.setToolTip("Открыть страницу мода")
+
+    def mouseReleaseEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton and self.rect().contains(event.position().toPoint()):
+            self.clicked.emit()
+            event.accept()
+        else:
+            super().mouseReleaseEvent(event)
+
+    def keyPressEvent(self, event):
+        if event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter, Qt.Key.Key_Space):
+            self.clicked.emit()
+            event.accept()
+        else:
+            super().keyPressEvent(event)
+
+
 class ModCard(QFrame):
     """Карточка мода в каталоге: превью, категория, автор, статистика, кнопка."""
 
@@ -154,13 +178,14 @@ class ModCard(QFrame):
         self._card_w = 0
         self._preview_source = QPixmap()
         self.setObjectName("modCard")
-        self.setToolTip("Двойной клик — описание и скриншоты мода")
+        self.setToolTip("Нажмите на обложку или название — описание и скриншоты мода")
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(8, 8, 8, 8)
         layout.setSpacing(4)
 
-        self.preview = QLabel()
+        self.preview = ClickableLabel()
+        self.preview.clicked.connect(lambda: self.details_requested.emit(self.record))
         self.preview.setObjectName("preview")
         self.preview.setFixedSize(self.PREVIEW_W, self.PREVIEW_H)
         self.preview.setAlignment(Qt.AlignmentFlag.AlignCenter)
@@ -199,7 +224,8 @@ class ModCard(QFrame):
         top.addWidget(self.favorite_btn)
         layout.addLayout(top)
 
-        self.name_label = QLabel(record.name)
+        self.name_label = ClickableLabel(record.name)
+        self.name_label.clicked.connect(lambda: self.details_requested.emit(self.record))
         self.name_label.setWordWrap(True)
         self.name_label.setTextFormat(Qt.TextFormat.PlainText)
         self.name_label.setToolTip(record.name)
@@ -302,21 +328,6 @@ class ModCard(QFrame):
         self._action_stack.addWidget(self._progress_panel)
         self._action_stack.setMinimumHeight(32)
         layout.addWidget(self._action_stack)
-        links = QHBoxLayout()
-        links.setSpacing(4)
-        self.details_btn = QPushButton("Подробнее")
-        self.details_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.details_btn.clicked.connect(lambda: self.details_requested.emit(self.record))
-        links.addWidget(self.details_btn, 1)
-        self.source_btn = QPushButton("GameBanana ↗")
-        self.source_btn.setAccessibleName("Открыть на GameBanana")
-        self.source_btn.setToolTip("Открыть полную страницу мода в браузере")
-        self.source_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.source_btn.setEnabled(bool(canonical_profile_url(record)))
-        self.source_btn.clicked.connect(lambda: open_mod_source(self.record, self))
-        links.addWidget(self.source_btn, 1)
-        layout.addLayout(links)
-
         self.set_card_width(self.CARD_W)
         self.set_installed(installed)
 
@@ -463,6 +474,4 @@ class ModCard(QFrame):
 
     # ------------------------------------------------------------------ мышь
     def mouseDoubleClickEvent(self, event) -> None:  # noqa: N802 (Qt API)
-        if event.button() == Qt.MouseButton.LeftButton:
-            self.details_requested.emit(self.record)
         super().mouseDoubleClickEvent(event)
