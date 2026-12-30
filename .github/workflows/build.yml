@@ -44,7 +44,7 @@ jobs:
 
       - name: Тесты ядра
         timeout-minutes: 4
-        run: python -X faulthandler -u -m unittest discover -s tests -v
+        run: python -X faulthandler -u tests/run_windows_tests.py
 
       - name: Версия приложения (dlmm/__init__.py)
         shell: bash

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import os
+import sys
 import tempfile
 import threading
 import time
@@ -10,6 +11,7 @@ from pathlib import Path
 from unittest import mock
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+from PyQt6.QtCore import qInstallMessageHandler
 from PyQt6.QtWidgets import QApplication
 from PyQt6.QtTest import QTest
 from dlmm.api.gamebanana import ModRecord, GameBananaError
@@ -26,6 +28,13 @@ class CatalogueLoadingTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.app = QApplication.instance() or QApplication(["catalogue-loading-test"])
+        # Emit native Qt warnings/fatal messages to the CI log, also on Windows.
+        def log_qt(kind, context, message):
+            if kind.name in ("QtWarningMsg", "QtCriticalMsg", "QtFatalMsg"):
+                print(f"[catalogue Qt {kind.name}] {message}", file=sys.stderr, flush=True)
+        cls._qt_handler = log_qt
+        old = qInstallMessageHandler(log_qt)
+        cls.addClassCleanup(qInstallMessageHandler, old)
 
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -37,18 +46,22 @@ class CatalogueLoadingTests(unittest.TestCase):
         self.client.get_categories.return_value = []
         self.release = threading.Event()
         self.release.set()
+        print("[catalogue] construct", file=sys.stderr, flush=True)
         self.page = ModsPage(Settings(), self.client, _Mods())
         self.page._settings.save = lambda: None
         self.page.resize(1050, 750)
         self.page.show()
+        print("[catalogue] shown", file=sys.stderr, flush=True)
         self.addCleanup(self._close)
 
     def _close(self):
+        print("[catalogue] cleanup: shutdown", file=sys.stderr, flush=True)
         self.release.set()
         self.page.shutdown()
         self.page.close()
         self.page.deleteLater()
         QTest.qWait(20)
+        print("[catalogue] cleanup complete", file=sys.stderr, flush=True)
 
     def wait(self, cond, seconds=4):
         deadline = time.monotonic() + seconds
@@ -81,7 +94,9 @@ class CatalogueLoadingTests(unittest.TestCase):
         self.client.list_mods.side_effect = [GameBananaError("Сеть недоступна: timeout"), ([], 0)]
         # Same action as a click on a hero chip.
         self.page._set_hero(39980)
+        print("[catalogue] hero selected", file=sys.stderr, flush=True)
         self.wait(lambda: self.page._loader is None and bool(self.page._catalog_error))
+        print("[catalogue] error visible", file=sys.stderr, flush=True)
         self.assertTrue(self.page._catalog_retry.isVisible())
         self.assertFalse(self.page._catalog_progress.isVisible())
         self.assertIn("Не удалось", self.page._catalog_state_title.text())
@@ -89,7 +104,9 @@ class CatalogueLoadingTests(unittest.TestCase):
         self.page._autoload_if_needed()
         self.assertEqual(self.client.list_mods.call_count, 1)
         self.page._catalog_retry.click()
+        print("[catalogue] retry requested", file=sys.stderr, flush=True)
         self.wait(lambda: self.page._loader is None and self.page._no_more)
+        print("[catalogue] empty result received", file=sys.stderr, flush=True)
         self.assertTrue(self.page._catalog_state.isVisible())
         self.assertIn("Ничего не найдено", self.page._catalog_state_title.text())
         self.assertFalse(self.page._catalog_retry.isVisible())
