@@ -278,6 +278,7 @@ class _Stat(QFrame):
 
 class _DashCard(QFrame):
     install_requested = pyqtSignal(object)
+    details_requested = pyqtSignal(object)
 
     def __init__(self, record: ModRecord, parent=None) -> None:
         super().__init__(parent)
@@ -306,12 +307,16 @@ class _DashCard(QFrame):
             self.metrics.full("Устарел")
             self.metrics.setToolTip("Устаревший по данным GameBanana; проверьте совместимость")
             self.metrics.setObjectName("warn")
-        row.addWidget(self.metrics, 1)
+        root.addWidget(self.metrics)
+        self.details = QPushButton("Подробнее")
+        self.details.setObjectName("dashboardCardAction")
+        self.details.clicked.connect(lambda: self.details_requested.emit(record))
+        row.addWidget(self.details, 1)
         self.action = QPushButton("Установить")
         self.action.setObjectName("dashboardCardAction")
         self.action.setAccessibleName("Установить мод: " + record.name)
         self.action.clicked.connect(lambda: self.install_requested.emit(record))
-        row.addWidget(self.action)
+        row.addWidget(self.action, 1)
         root.addLayout(row)
         self.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
 
@@ -331,6 +336,7 @@ class _Featured(QFrame):
     """Витрина: мягкий широкоформатный фон, отдельный целый кадр и крупный CTA."""
 
     install_requested = pyqtSignal(object)
+    details_requested = pyqtSignal(object)
     catalog_requested = pyqtSignal()
 
     def __init__(self, parent=None) -> None:
@@ -373,6 +379,11 @@ class _Featured(QFrame):
         actions.addWidget(self.catalog)
         self.catalog.hide()
         col.addLayout(actions)
+        self.details = QPushButton("Подробнее о моде")
+        self.details.setObjectName("dashboardHeroCatalog")
+        self.details.clicked.connect(self._details)
+        self.details.hide()
+        col.addWidget(self.details)
         col.addStretch(1)
         self.body.addWidget(self.text, 4)
         self.cover = _Cover(194, max_height=340)
@@ -438,11 +449,16 @@ class _Featured(QFrame):
         else:
             self.install_requested.emit(self.record)
 
+    def _details(self) -> None:
+        if self.record is not None:
+            self.details_requested.emit(self.record)
+
     def show_record(self, record: ModRecord | None, message: str = "Нет доступной рекомендации") -> None:
         self.record = record
         if record is None:
             self.cover.hide()
             self.catalog.hide()
+            self.details.hide()
             self.metrics.hide()
             self.name.full(message)
             self.meta.full("Подборка по данным GameBanana")
@@ -454,6 +470,7 @@ class _Featured(QFrame):
             return
         self.cover.show()
         self.catalog.show()
+        self.details.show()
         self.cover.set_record(record)
         self.name.full(record.name)
         self.meta.full(f"{record.category or 'Мод'}  ·  Автор: {record.author or 'неизвестен'}")
@@ -599,6 +616,7 @@ class DashboardPage(QWidget):
 
     catalog_requested = pyqtSignal()
     install_requested = pyqtSignal(object)
+    details_requested = pyqtSignal(object)
     profiles_requested = pyqtSignal()
     updates_requested = pyqtSignal()
     diagnostics_requested = pyqtSignal()
@@ -680,6 +698,7 @@ class DashboardPage(QWidget):
         self._body.addLayout(title_row)
         self._featured = _Featured()
         self._featured.install_requested.connect(self.install_requested.emit)
+        self._featured.details_requested.connect(self.details_requested.emit)
         self._featured.catalog_requested.connect(self.catalog_requested.emit)
         self._body.addWidget(self._featured)
 
@@ -875,6 +894,7 @@ class DashboardPage(QWidget):
                     continue
                 card = _DashCard(record, section.host)
                 card.install_requested.connect(self.install_requested.emit)
+                card.details_requested.connect(self.details_requested.emit)
                 card.set_installed(self._key(record) in self._installed)
                 section.cards.append(card)
                 self._watch_cover(record, card.cover)

@@ -160,6 +160,41 @@ def first_image_url(media: dict | None, prefer: str = "530") -> str:
     return ""
 
 
+def canonical_profile_url(record: ModRecord) -> str:
+    """Use the submission identity, not an arbitrary URL returned by an API."""
+    section = {"mod": "mods", "sound": "sounds", "wip": "wips"}.get(record.model.casefold())
+    if not section or not isinstance(record.mod_id, int) or record.mod_id <= 0:
+        return ""
+    return f"https://gamebanana.com/{section}/{record.mod_id}"
+
+
+def is_preview_image_url(url: str) -> bool:
+    from urllib.parse import urlsplit
+    try:
+        parts = urlsplit(url)
+        return (parts.scheme == "https"
+                and parts.netloc.lower() in {"images.gamebanana.com", "files.gamebanana.com"}
+                and parts.path.lower().endswith((".jpg", ".jpeg", ".png", ".webp", ".gif")))
+    except ValueError:
+        return False
+
+
+def preview_image_urls(media: dict | None) -> list[str]:
+    """Collect actual submission screenshots, excluding arbitrary external URLs."""
+    if not isinstance(media, dict):
+        return []
+    result = []
+    for image in media.get("_aImages") or []:
+        if not isinstance(image, dict):
+            continue
+        url = first_image_url({"_aImages": [image]})
+        if is_preview_image_url(url) and url not in result:
+            result.append(url)
+        if len(result) >= 5:
+            break
+    return result
+
+
 def parse_mmdl_url(text: str) -> tuple[int, int | None] | None:
     """Разбирает ссылку протокола. Возвращает (file_id, mod_id | None)."""
     match = _MMDL_RE.search(text or "")
@@ -563,11 +598,12 @@ class GameBananaClient:
             "model": str(data.get("_sModelName") or ""),
             "name": str(data.get("_sName") or ""),
             "author": str((data.get("_aSubmitter") or {}).get("_sName") or ""),
-            "description": description[:600],
+            "description": description,
             "version": str(data.get("_sVersion") or ""),
             "obsolete": data.get("_bIsObsolete") if isinstance(data.get("_bIsObsolete"), bool) else None,
             "profile_url": str(data.get("_sProfileUrl") or ""),
             "preview_url": first_image_url(data.get("_aPreviewMedia")),
+            "preview_urls": preview_image_urls(data.get("_aPreviewMedia")),
             "files": files,
         }
 

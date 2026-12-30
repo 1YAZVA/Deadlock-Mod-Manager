@@ -5,12 +5,13 @@ from __future__ import annotations
 import math
 import time
 
-from PyQt6.QtCore import QPoint, QRect, QSize, Qt, pyqtSignal
-from PyQt6.QtGui import QPixmap
+from PyQt6.QtCore import QPoint, QRect, QSize, Qt, QUrl, pyqtSignal
+from PyQt6.QtGui import QDesktopServices, QPixmap
 from PyQt6.QtWidgets import (
     QFrame,
     QHBoxLayout,
     QLabel,
+    QMessageBox,
     QLayout,
     QPushButton,
     QProgressBar,
@@ -21,8 +22,7 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
-from dlmm.api.gamebanana import ModRecord
-from dlmm.core.system import open_url
+from dlmm.api.gamebanana import ModRecord, canonical_profile_url
 from dlmm.ui.theme import BORDER, CARD, TEXT
 
 
@@ -127,9 +127,16 @@ def human_count(num: int) -> str:
     return str(num)
 
 
+def open_mod_source(record: ModRecord, parent: QWidget | None = None) -> None:
+    url = canonical_profile_url(record)
+    if not url or not QDesktopServices.openUrl(QUrl(url)):
+        QMessageBox.warning(parent, "GameBanana", "Не удалось открыть страницу мода в браузере.")
+
+
 class ModCard(QFrame):
     """Карточка мода в каталоге: превью, категория, автор, статистика, кнопка."""
 
+    details_requested = pyqtSignal(object)  # ModRecord
     install_requested = pyqtSignal(object)  # ModRecord
     favorite_toggled = pyqtSignal(object, bool)  # ModRecord, в избранном ли
 
@@ -147,7 +154,7 @@ class ModCard(QFrame):
         self._card_w = 0
         self._preview_source = QPixmap()
         self.setObjectName("modCard")
-        self.setToolTip("Двойной клик — открыть страницу мода на GameBanana")
+        self.setToolTip("Двойной клик — описание и скриншоты мода")
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(8, 8, 8, 8)
@@ -295,6 +302,20 @@ class ModCard(QFrame):
         self._action_stack.addWidget(self._progress_panel)
         self._action_stack.setMinimumHeight(32)
         layout.addWidget(self._action_stack)
+        links = QHBoxLayout()
+        links.setSpacing(4)
+        self.details_btn = QPushButton("Подробнее")
+        self.details_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.details_btn.clicked.connect(lambda: self.details_requested.emit(self.record))
+        links.addWidget(self.details_btn, 1)
+        self.source_btn = QPushButton("GameBanana ↗")
+        self.source_btn.setAccessibleName("Открыть на GameBanana")
+        self.source_btn.setToolTip("Открыть полную страницу мода в браузере")
+        self.source_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.source_btn.setEnabled(bool(canonical_profile_url(record)))
+        self.source_btn.clicked.connect(lambda: open_mod_source(self.record, self))
+        links.addWidget(self.source_btn, 1)
+        layout.addLayout(links)
 
         self.set_card_width(self.CARD_W)
         self.set_installed(installed)
@@ -442,6 +463,6 @@ class ModCard(QFrame):
 
     # ------------------------------------------------------------------ мышь
     def mouseDoubleClickEvent(self, event) -> None:  # noqa: N802 (Qt API)
-        if self.record.profile_url:
-            open_url(self.record.profile_url)
+        if event.button() == Qt.MouseButton.LeftButton:
+            self.details_requested.emit(self.record)
         super().mouseDoubleClickEvent(event)

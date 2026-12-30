@@ -47,9 +47,11 @@ class DownloadRow(QFrame):
     retry_requested = pyqtSignal(int)
     dismiss_requested = pyqtSignal(int)
 
-    def __init__(self, token: int, title: str, parent: QWidget | None = None) -> None:
+    def __init__(self, token: int, title: str, parent: QWidget | None = None,
+                 identity: tuple[str, int] | None = None) -> None:
         super().__init__(parent)
         self.token = token
+        self.identity = identity
         self._title = title
         self._last_time = time.monotonic()
         self._last_progress_time = self._last_time
@@ -86,6 +88,14 @@ class DownloadRow(QFrame):
         self.action_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.action_btn.clicked.connect(self._on_action)
         head.addWidget(self.action_btn)
+        # Повторить и убрать — разные действия. Ошибка не должна быть
+        # навсегда закреплена в очереди, если пользователь решил не качать.
+        self.dismiss_btn = QPushButton("Убрать")
+        self.dismiss_btn.setObjectName("downloadAction")
+        self.dismiss_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.dismiss_btn.setToolTip("Убрать запись из истории (мод не удаляется)")
+        self.dismiss_btn.clicked.connect(lambda: self.dismiss_requested.emit(self.token))
+        head.addWidget(self.dismiss_btn)
         layout.addLayout(head)
 
         self.progress = QProgressBar()
@@ -124,6 +134,8 @@ class DownloadRow(QFrame):
         self.action_btn.setText(action)
         self.action_btn.setEnabled(not self._cancelling)
         self.action_btn.setAccessibleName(f"{action}: {self._title}")
+        self.dismiss_btn.setAccessibleName(f"Убрать ошибку: {self._title}")
+        self.dismiss_btn.setVisible(self._state == "failed" and self._retryable)
 
     def _on_action(self) -> None:
         if self._state in ("active", "queued"):
@@ -176,6 +188,7 @@ class DownloadRow(QFrame):
             self._filename = filename
         self.name_label.setToolTip(self._title + ("\nФайл: " + self._filename if self._filename else ""))
         self.action_btn.setAccessibleName(f"{self.action_btn.text()}: {self._title}")
+        self.dismiss_btn.setAccessibleName(f"Убрать ошибку: {self._title}")
         if self._state == "queued":
             self._describe_waiting()
         elif self._state == "active" and not self._transferring and not self._cancelling:
@@ -341,21 +354,34 @@ class DownloadsPanel(QFrame):
         self.hide()
 
     # ------------------------------------------------------------- API
-    def _new_row(self, token: int, title: str) -> DownloadRow:
-        row = DownloadRow(token, title, self._holder)
+    def _new_row(self, token: int, title: str,
+                 identity: tuple[str, int] | None = None) -> DownloadRow:
+        row = DownloadRow(token, title, self._holder, identity)
         row.cancel_requested.connect(self.cancel_requested)
         row.retry_requested.connect(self._on_retry)
         row.dismiss_requested.connect(self.remove)
         self._rows[token] = row
         return row
 
-    def enqueue(self, token: int, title: str, size: int = 0) -> None:
+    def _discard_old_failures(self, identity: tuple[str, int] | None, keep: int) -> None:
+        if identity is None:
+            return
+        for token in [t for t, r in self._rows.items()
+                      if t != keep and r.identity == identity and r._state == "failed"]:
+            self.remove(token)
+
+    def enqueue(self, token: int, title: str, size: int = 0,
+                identity: tuple[str, int] | None = None) -> None:
         row = self._rows.get(token)
         if row is not None:
             if row._state in ("active", "queued"):
                 return
             self.remove(token)
-        row = self._new_row(token, title)
+        # Эту же загрузку могли снова начать не кнопкой Повторить, а из
+        # каталога. Токен новый, но (модель, ID) тот же. Старую ошибку
+        # заменяем новой попыткой, не трогая одноимённые моды или звуки.
+        self._discard_old_failures(identity, token)
+        row = self._new_row(token, title, identity)
         row.set_details(size=size)
         row.queue()
         self._reorder()
@@ -396,6 +422,8 @@ class DownloadsPanel(QFrame):
         if row is None:
             return
         row.finish(message)
+        self._retry_actions.pop(token, None)
+        self._discard_old_failures(row.identity, token)
         self._reorder()
 
     def fail(self, token: int, message: str, retry=None) -> None:

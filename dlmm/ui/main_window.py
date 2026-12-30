@@ -163,6 +163,7 @@ class MainWindow(QMainWindow):
         self._installed_page.repair_requested.connect(self.repair_mods)
         self._installed_page.changed.connect(self._update_status)
         self._installed_page.changed.connect(self._on_installed_files_changed)
+        self._installed_page.details_requested.connect(self._mods_page._show_mod_details)
         self._mods_page.installed_changed.connect(self._update_status)
         self._settings_page.saved.connect(self._on_settings_saved)
         self._settings_page.repair_requested.connect(self.repair_mods)
@@ -177,6 +178,7 @@ class MainWindow(QMainWindow):
 
         self._dashboard_page.catalog_requested.connect(lambda: self._switch_page(0))
         self._dashboard_page.install_requested.connect(self._install_from_dashboard)
+        self._dashboard_page.details_requested.connect(self._mods_page._show_mod_details)
         self._dashboard_page.profiles_requested.connect(lambda: self._switch_page(4))
         self._dashboard_page.updates_requested.connect(lambda: self._switch_page(5))
         self._dashboard_page.diagnostics_requested.connect(lambda: self._switch_page(6))

@@ -58,6 +58,7 @@ from dlmm.ui.widgets import (
     human_count,
     human_size,
 )
+from dlmm.ui.mod_details import ModDetailsDialog
 from dlmm.ui.workers import ApiWorker, CatalogLoader, DownloadWorker, SearchLoader
 
 _SKINS_ID = next(
@@ -161,6 +162,7 @@ class ModsPage(QWidget):
         self._notify_seq = 0
         self._active_download: int | None = None
         self._closing = False
+        self._detail_workers: set[ApiWorker] = set()
         self._batch_success = False
         self._batch_failed = False
         self._card_failures: dict[tuple[str, int], str] = {}
@@ -983,6 +985,7 @@ class ModsPage(QWidget):
             )
             card.set_favorite(record.mod_id in favorite_ids)
             card.install_requested.connect(self._on_install_clicked)
+            card.details_requested.connect(self._show_mod_details)
             card.favorite_toggled.connect(self._on_favorite_toggled)
             self._cards.append(card)
             if record.preview_url:
@@ -1082,6 +1085,31 @@ class ModsPage(QWidget):
         self._relayout()
         self._update_counts()
 
+    def _show_mod_details(self, record: ModRecord) -> None:
+        if self._closing:
+            return
+        dialog = ModDetailsDialog(record, self)
+        dialog.setWindowModality(Qt.WindowModality.WindowModal)
+
+        def fetch():
+            dialog.loading()
+            fn = (self._client.get_sound_profile if record.model.casefold() == "sound"
+                  else self._client.get_mod_profile)
+            worker = ApiWorker(fn, record.mod_id, parent=self)
+            self._detail_workers.add(worker)
+            worker.ok.connect(dialog.set_profile)
+            worker.err.connect(dialog.set_error)
+            worker.finished.connect(lambda w=worker: self._detail_finished(w))
+            worker.start()
+
+        dialog.retry_requested.connect(fetch)
+        dialog.open()
+        fetch()
+
+    def _detail_finished(self, worker: ApiWorker) -> None:
+        self._detail_workers.discard(worker)
+        worker.deleteLater()
+
     def _on_favorite_toggled(self, record: ModRecord, favorite: bool) -> None:
         items = [
             dict(item)
@@ -1128,6 +1156,7 @@ class ModsPage(QWidget):
                     parent=self._grid_holder,
                 )
                 card.install_requested.connect(self._on_install_clicked)
+                card.details_requested.connect(self._show_mod_details)
                 card.favorite_toggled.connect(self._on_favorite_toggled)
                 if record.preview_url:
                     self._load_preview(card)
@@ -1390,7 +1419,8 @@ class ModsPage(QWidget):
         self._card_cancelled.discard(self._record_key(record))
         if self._downloads_panel is not None:
             self._downloads_panel.enqueue(token, profile.get("name") or record.name,
-                                         size=file_item.size if file_item else 0)
+                                         size=file_item.size if file_item else 0,
+                                         identity=self._record_key(record) if record.mod_id else None)
         self._sync_download_cards()
         self.queue_changed.emit(len(self._downloads))
         # Не начинаем внутри обработчика клика — очередь сначала видна в UI.
@@ -2191,6 +2221,7 @@ class ModsPage(QWidget):
             self._search_worker,
             self._categories_worker,
             self._heroes_worker,
+            *self._detail_workers,
             *(entry.get("worker") for entry in self._downloads.values()),
         ]
         for worker in workers:

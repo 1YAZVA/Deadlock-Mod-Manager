@@ -35,6 +35,7 @@ class QueueIntegrationTests(unittest.TestCase):
         self.calls = []
         self.downloads = []
         self.installed = []
+        self.fail_downloads = {3}
         self.release = threading.Event()
         outer = self
         class Client:
@@ -49,7 +50,7 @@ class QueueIntegrationTests(unittest.TestCase):
                     while not outer.release.wait(0.01):
                         if cancel_cb():raise DownloadCancelled("Загрузка отменена")
                 if cancel_cb():raise DownloadCancelled("Загрузка отменена")
-                if mid==3: raise RuntimeError("timeout")
+                if mid in outer.fail_downloads: raise RuntimeError("timeout")
                 dest.parent.mkdir(parents=True,exist_ok=True)
                 dest.write_bytes(b"fake")
                 progress_cb(5000,5000)
@@ -109,6 +110,48 @@ class QueueIntegrationTests(unittest.TestCase):
         self.assertTrue(self.page._cards[0].is_installed)
         self.assertEqual(self.page._cards[2]._download_state,"failed")
         self.assertEqual(len(self.panel._rows),10)
+
+    def test_catalog_success_clears_previous_download_error(self):
+        card = self.page._cards[2]
+        card.install_btn.click()
+        self.until(lambda: not self.page.has_install_work())
+        self.assertEqual(self.panel._rows[1]._state, "failed")
+        self.assertEqual(card._download_state, "failed")
+        self.fail_downloads.clear()
+        # Новая попытка из карточки, а не из истории загрузок.
+        card.install_btn.click()
+        self.until(lambda: not self.page.has_install_work())
+        self.assertEqual(self.installed, [3])
+        self.assertEqual(list(self.panel._rows), [2])
+        self.assertEqual(self.panel._rows[2]._state, "done")
+        self.assertNotIn(1, self.panel._retry_actions)
+        self.assertNotIn("Ошибки:", self.panel._count.text())
+        self.assertTrue(card.is_installed)
+
+    def test_profile_error_replaced_by_success_from_catalog(self):
+        card = self.page._cards[1]
+        existing = self.page._client.get_mod_profile
+        attempts = 0
+
+        def profile(mod_id):
+            nonlocal attempts
+            attempts += 1
+            if attempts == 1:
+                raise RuntimeError("connection timeout")
+            return existing(mod_id)
+
+        self.page._client.get_mod_profile = profile
+        card.install_btn.click()
+        self.until(lambda: not self.page.has_install_work())
+        self.assertEqual(self.panel._rows[1]._state, "failed")
+        self.assertFalse(self.installed)
+        card.install_btn.click()
+        self.until(lambda: not self.page.has_install_work())
+        self.assertEqual(attempts, 2)
+        self.assertEqual(self.installed, [2])
+        self.assertEqual(list(self.panel._rows), [2])
+        self.assertEqual(self.panel._rows[2]._state, "done")
+        self.assertFalse(self.panel._retry_actions)
 
     def test_active_cancel_advances_without_install(self):
         self.page._cards[0].install_btn.click()

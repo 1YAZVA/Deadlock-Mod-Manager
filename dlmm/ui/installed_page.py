@@ -39,6 +39,7 @@ from dlmm.core.collection import (
     items_from_installed,
 )
 from dlmm.core.mods import InstalledMod, ModError, ModManager
+from dlmm.api.gamebanana import ModRecord, canonical_profile_url
 from dlmm.core.system import open_in_explorer, open_url
 from dlmm.ui.theme import ACCENT, ACCENT_LIGHT, BORDER, CARD_HOVER, DIM, OK, TEXT
 from dlmm.ui.widgets import FlowLayout, human_size
@@ -117,6 +118,7 @@ class InstalledCard(QFrame):
 
     toggle_requested = pyqtSignal(object, bool)
     delete_requested = pyqtSignal(object)
+    details_requested = pyqtSignal(object)
 
     def __init__(self, mod: InstalledMod, parent=None) -> None:
         super().__init__(parent)
@@ -197,6 +199,15 @@ class InstalledCard(QFrame):
         self.delete_btn.setToolTip("Удалить файлы этого мода; потребуется подтверждение")
         self.delete_btn.clicked.connect(lambda: self.delete_requested.emit(mod))
         action_layout.addWidget(self.delete_btn)
+        if mod.mod_id is not None:
+            record = ModRecord(mod.mod_id, mod.mod_name or mod.file_name, model=mod.model,
+                               author=mod.author, category=mod.category,
+                               preview_url=mod.preview_url, version=mod.source_version)
+            if canonical_profile_url(record):
+                self.details_btn = QPushButton("Подробнее")
+                self.details_btn.setToolTip("Описание и скриншоты мода на GameBanana")
+                self.details_btn.clicked.connect(lambda: self.details_requested.emit(record))
+                action_layout.addWidget(self.details_btn)
         layout.addWidget(actions, 0, Qt.AlignmentFlag.AlignVCenter)
 
     def set_row_width(self, width: int) -> None:
@@ -217,6 +228,7 @@ class InstalledCard(QFrame):
 class InstalledPage(QWidget):
     """Список .vpk в game/citadel/addons с действиями."""
 
+    details_requested = pyqtSignal(object)
     changed = pyqtSignal()  # моды включили/отключили/удалили
     repair_requested = pyqtSignal()  # общий безопасный ремонт из главного окна
     import_requested = pyqtSignal(str)  # вставить сборку (пустая строка = из буфера)
@@ -418,6 +430,7 @@ class InstalledPage(QWidget):
             card = InstalledCard(mod, self._card_host)
             card.toggle_requested.connect(self._schedule_toggle)
             card.delete_requested.connect(self._delete_mod)
+            card.details_requested.connect(self.details_requested.emit)
             self._cards.append(card)
             self._icon_items[mod.file_name] = card.preview
             self._apply_row_icon(mod, card.preview)

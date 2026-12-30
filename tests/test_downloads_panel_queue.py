@@ -97,6 +97,38 @@ class DownloadsPanelQueueTests(unittest.TestCase):
         self.assertFalse(p._scroll.isVisible())
         self.assertTrue(p._summary_progress.isVisible())
 
+    def test_retryable_error_can_be_dismissed_without_retry_or_removing_active(self) -> None:
+        p = self.panel
+        retry = mock.Mock()
+        p.start(1, "Active")
+        p.enqueue(2, "Broken", identity=("mod", 22))
+        p.fail(2, "Нет связи", retry=retry)
+        row = p._rows[2]
+        self.assertEqual(row.action_btn.text(), "Повторить")
+        self.assertFalse(row.dismiss_btn.isHidden())
+        row.dismiss_btn.click()
+        self.assertNotIn(2, p._rows)
+        self.assertNotIn(2, p._retry_actions)
+        self.assertEqual(p._rows[1]._state, "active")
+        retry.assert_not_called()
+
+    def test_new_attempt_replaces_matching_error_only(self) -> None:
+        p = self.panel
+        retry = mock.Mock()
+        for token, key in [(1, ("mod", 57)), (2, ("sound", 57)), (3, ("mod", 58))]:
+            p.enqueue(token, "Same name", identity=key)
+            p.fail(token, "Нет связи", retry=retry)
+        p.enqueue(4, "Renamed mod", identity=("mod", 57))
+        self.assertEqual(set(p._rows), {2, 3, 4})
+        self.assertNotIn(1, p._retry_actions)
+        p.start(4, "Renamed mod")
+        p.finish(4)
+        self.assertEqual(p._rows[4]._state, "done")
+        self.assertEqual(p._rows[2]._state, "failed")
+        self.assertEqual(p._rows[3]._state, "failed")
+        retry.assert_not_called()
+        self.assertTrue(p._rows[4].dismiss_btn.isHidden())
+
     def test_cancel_queue_and_active_and_retry(self) -> None:
         p = self.panel
         p.enqueue(1, "Waiting")
