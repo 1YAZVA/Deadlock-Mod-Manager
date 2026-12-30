@@ -148,7 +148,7 @@ class Settings:
         if not isinstance(favorites, list):
             favorites = []
         clean: list[dict] = []
-        seen: set[int] = set()
+        seen: set[tuple[str, int]] = set()
         for item in favorites:
             if not isinstance(item, dict):
                 continue
@@ -156,9 +156,10 @@ class Settings:
                 mod_id = int(item.get("mod_id"))
             except (TypeError, ValueError):
                 continue
-            if mod_id in seen:
+            identity = (str(item.get("model") or "Mod").casefold(), mod_id)
+            if identity in seen:
                 continue
-            seen.add(mod_id)
+            seen.add(identity)
             clean.append(dict(item))
         self.favorites = clean
 

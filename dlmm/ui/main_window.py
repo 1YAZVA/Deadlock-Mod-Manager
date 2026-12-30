@@ -518,6 +518,9 @@ class MainWindow(QMainWindow):
         page.back_requested.connect(self._back_from_mod_details)
         page.retry_requested.connect(lambda: self._mods_page.load_mod_details(page))
         page.install_requested.connect(self._install_from_details)
+        page.set_favorite(self._mods_page.is_favorite(record))
+        page.favorite_requested.connect(self._mods_page._on_favorite_toggled)
+        page.update_translation_requested.connect(lambda profile: self._mods_page.load_update_translation(page, profile))
         self._stack.setCurrentWidget(page)
         self._sync_detail_state()
         self._mods_page.load_mod_details(page)
@@ -525,6 +528,7 @@ class MainWindow(QMainWindow):
     def _discard_mod_details(self) -> None:
         page = self._detail_page
         if page is not None:
+            self._mods_page.cancel_update_translation(page)
             self._detail_page = None
             self._stack.removeWidget(page)
             page.deleteLater()

@@ -37,6 +37,7 @@ import requests
 
 from dlmm import __version__
 from dlmm.config import GAMEBANANA_GAME_ID
+from dlmm.api.hero_details import hero_for_category
 
 # Поддерживаем все варианты, которые встречаются на практике:
 #   deadlock-mod-manager:https://gamebanana.com/mmdl/1914510,Mod,711092
@@ -197,6 +198,25 @@ def preview_image_urls(media: dict | None) -> list[str]:
     return result
 
 
+def preview_thumbnail_urls(media: dict | None) -> dict[str, str]:
+    """Map original screenshots to inexpensive thumbnail files where provided."""
+    if not isinstance(media, dict):
+        return {}
+    result = {}
+    for image in media.get("_aImages") or []:
+        if not isinstance(image, dict):
+            continue
+        urls = preview_image_urls({"_aImages": [image]})
+        if not urls:
+            continue
+        base = str(image.get("_sBaseUrl") or "").rstrip("/")
+        thumb = image.get("_sFile220") or image.get("_sFile100") or image.get("_sFile530")
+        url = f"{base}/{thumb}" if base and thumb else ""
+        if is_preview_image_url(url) and url != urls[0]:
+            result[urls[0]] = url
+    return result
+
+
 def parse_mmdl_url(text: str) -> tuple[int, int | None] | None:
     """Разбирает ссылку протокола. Возвращает (file_id, mod_id | None)."""
     match = _MMDL_RE.search(text or "")
@@ -280,6 +300,77 @@ def record_from_dict(data: dict) -> ModRecord | None:
         tags=tuple(str(tag) for tag in tags),
         obsolete=data.get("obsolete") if isinstance(data.get("obsolete"), bool) else None,
     )
+
+
+def _safe_int(value):
+    try:
+        return max(0, int(value or 0))
+    except (ValueError, TypeError):
+        return 0
+
+
+# Exact, narrowly scoped phrases, not inference from unrelated author prose.
+_CHANGE_TEXT_RU = {
+    "fixed missing sounds": "Исправлено отсутствие звуков",
+    "fixed camera issues": "Исправлены проблемы с камерой",
+    "fixed camera issue": "Исправлена проблема с камерой",
+    "fixed camera": "Исправлена камера",
+    "fixed sounds": "Исправлены звуки",
+    "added a louder version": "Добавлен более громкий вариант",
+    "fixed bug": "Исправлена ошибка",
+    "fixed bugs": "Исправлены ошибки",
+    "updated textures": "Обновлены текстуры",
+    "improved textures": "Улучшены текстуры",
+    "updated icons": "Обновлены иконки",
+    "added icons": "Добавлены иконки",
+    "minor fixes": "Незначительные исправления",
+    "fixed animations": "Исправлены анимации",
+    "fixed particles": "Исправлены эффекты частиц",
+    "fixed crashes": "Исправлены вылеты",
+    "fixed a crash": "Исправлен вылет",
+    "fixed low healthbar bug": "Исправлена ошибка полоски здоровья",
+    "fixed old gameinfo file": "Исправлен старый файл gameinfo",
+    "added new white color scheme": "Добавлена новая белая цветовая схема",
+    "added new hero ingame icons": "Добавлены новые игровые иконки героя",
+}
+_UPDATE_TITLE_RU = {"sounds/camera fix": "Исправление звуков и камеры", "louder version now out": "Добавлен более громкий вариант", "new icons and colors": "Новые иконки и цвета", "a imation fix": "Исправление анимации", "aimation fix": "Исправление анимации", "animation fix": "Исправление анимации"}
+_CHANGE_KIND_RU = {"bugfix": "Исправление", "addition": "Добавление", "improvement": "Улучшение", "adjustment": "Настройка", "tweak": "Настройка", "overhaul": "Переработка", "removal": "Удаление", "optimization": "Оптимизация", "refactor": "Переработка", "feature": "Новая функция"}
+
+
+def _license_display(raw):
+    value = str(raw or "")
+    if not value:
+        return "Лицензия не указана автором"
+    match = re.search(r"creativecommons\.org/licenses/(by(?:-nc)?(?:-sa|-nd)?)/(\d\.\d)", value, re.I)
+    if not match:
+        return "Условия автора на GameBanana"
+    code, version = match.groups()
+    terms = ["с указанием авторства"]
+    if "-nc" in code:
+        terms.append("некоммерческое использование")
+    if "-nd" in code:
+        terms.append("без распространения переработок")
+    if "-sa" in code:
+        terms.append("на тех же условиях")
+    return "CC " + code.upper() + " " + version + " · " + ", ".join(terms)
+
+
+def _parse_update(raw):
+    changes = []
+    for row in raw.get("_aChangeLog") or []:
+        if not isinstance(row, dict) or not isinstance(row.get("text"), str) or not row["text"].strip():
+            continue
+        original = row["text"].strip()
+        norm = original.casefold().rstrip(".!")
+        kind = str(row.get("cat") or "").casefold()
+        changes.append({"kind": _CHANGE_KIND_RU.get(kind, "Изменение"),
+                        "text": _CHANGE_TEXT_RU.get(norm, original), "original": original,
+                        "needs_ru": norm not in _CHANGE_TEXT_RU and not bool(re.search(r"[А-Яа-яЁё]", original))})
+    title = str(raw.get("_sName") or "Обновление")
+    return {"id": _safe_int(raw.get("_idRow")), "title": _UPDATE_TITLE_RU.get(title.casefold(), title),
+            "title_original": title, "needs_ru": title.casefold() not in _UPDATE_TITLE_RU and not bool(re.search(r"[А-Яа-яЁё]", title)),
+            "date": _safe_int(raw.get("_tsDateAdded")), "version": str(raw.get("_sVersion") or ""),
+            "changes": changes, "file_ids": [_safe_int(x) for x in raw.get("_aFileRowIds") or [] if _safe_int(x)]}
 
 
 class GameBananaClient:
@@ -555,6 +646,30 @@ class GameBananaClient:
         data = self._get_json(f"/Sound/{sound_id}/ProfilePage")
         return self._parse_profile(data, sound_id)
 
+    def get_details_profile(self, model: str, mod_id: int) -> dict:
+        """Extra update metadata only for the open detail page, not installs."""
+        kind = "Sound" if model.casefold() == "sound" else "Mod"
+        profile = (self.get_sound_profile(mod_id) if kind == "Sound" else self.get_mod_profile(mod_id))
+        profile["updates"] = []
+        if kind == "Sound":
+            profile["sound_status"] = "Звуковой мод"
+        if not profile.get("updates_count"):
+            return profile
+        try:
+            update_data = self._get_json(f"/{kind}/{mod_id}/Updates", {"_nPerpage": 3, "_nPage": 1})
+            records = update_data.get("_aRecords")
+            if not isinstance(records, list):
+                raise GameBananaError("Некорректный список обновлений")
+            profile["updates"] = [_parse_update(update) for update in records if isinstance(update, dict)
+                and not (update.get("_bIsPrivate") or update.get("_bIsTrashed") or update.get("_bIsWithheld"))]
+            sound_words = re.compile(r"\b(?:sounds?|audio|voice(?:lines?)?|sfx|voice lines?)\b", re.I)
+            if kind != "Sound" and any(sound_words.search(c.get("original", c.get("text", ""))) for u in profile["updates"] for c in u["changes"]):
+                profile["sound_status"] = "Изменения звуков указаны в журнале"
+        except (GameBananaError, TypeError, ValueError):
+            # Profile, files and gallery remain usable when the history fails.
+            profile["updates_error"] = True
+        return profile
+
     def _parse_profile(self, data: dict, mod_id: int) -> dict:
         """Разбирает общий для Mod/Sound ответ ProfilePage."""
         files: list[ModFile] = []
@@ -596,13 +711,19 @@ class GameBananaClient:
             or data.get("_sDescription")
             or ""
         )
+        category_raw = data.get("_aCategory") or {}
+        hero_name, hero_icon = hero_for_category(category_raw.get("_idRow") if isinstance(category_raw, dict) else None)
         return {
             "mod_id": mod_id,
+            "hero_name": hero_name, "hero_icon": hero_icon,
+            "sound_status": "Не указано",
+            "updates_count": _safe_int(data.get("_nUpdatesCount")),
             "model": str(data.get("_sModelName") or ""),
             "name": str(data.get("_sName") or ""),
             "author": str((data.get("_aSubmitter") or {}).get("_sName") or ""),
             "description": description,
             "license": str(data.get("_sLicense") or ""),
+            "license_display": _license_display(data.get("_sLicense")),
             "downloads": int(data.get("_nDownloadCount") or 0),
             "category": " / ".join(dict.fromkeys(str(c.get("_sName")) for c in
                 (data.get("_aSuperCategory"), data.get("_aCategory"))
@@ -620,6 +741,7 @@ class GameBananaClient:
             "profile_url": str(data.get("_sProfileUrl") or ""),
             "preview_url": first_image_url(data.get("_aPreviewMedia")),
             "preview_urls": preview_image_urls(data.get("_aPreviewMedia")),
+            "preview_thumbnails": preview_thumbnail_urls(data.get("_aPreviewMedia")),
             "files": files,
         }
 

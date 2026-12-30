@@ -57,6 +57,20 @@ class ModsLayoutTests(unittest.TestCase):
         QTimer.singleShot(ms, loop.quit)
         loop.exec()
 
+    def test_favorite_identity_distinguishes_sound_and_mod(self):
+        from dlmm.api.gamebanana import ModRecord
+        mod=ModRecord(42,"Visual",model="Mod")
+        sound=ModRecord(42,"Audio",model="Sound")
+        self.page._on_favorite_toggled(mod,True)
+        self.page._on_favorite_toggled(sound,True)
+        self.assertTrue(self.page.is_favorite(mod))
+        self.assertTrue(self.page.is_favorite(sound))
+        self.page._settings._sanitize()
+        self.assertEqual(len(self.page._settings.favorites),2)
+        self.page._on_favorite_toggled(mod,False)
+        self.assertFalse(self.page.is_favorite(mod))
+        self.assertTrue(self.page.is_favorite(sound))
+
     def test_new_cards_are_laid_out_after_first_page(self) -> None:
         self.page._append_records(self.records[:24])
         self.assertEqual(self.page._grid.count(), 24)
@@ -263,7 +277,7 @@ class ModsLayoutTests(unittest.TestCase):
         self.page._toggle_favorites()
 
         self.assertEqual(self.page._grid.count(), 1)
-        card = self.page._fav_cards[record.mod_id]
+        card = self.page._fav_cards[self.page._record_key(record)]
         self.assertEqual(card.record.name, record.name)
         self.assertTrue(card.favorite_btn.isChecked())
 

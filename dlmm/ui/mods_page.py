@@ -158,11 +158,12 @@ class ModsPage(QWidget):
         self._downloads: dict[int, dict] = {}
         self._download_seq = 0
         self._favorites_only = False
-        self._fav_cards: dict[int, ModCard] = {}
+        self._fav_cards: dict[tuple[str, int], ModCard] = {}
         self._notify_seq = 0
         self._active_download: int | None = None
         self._closing = False
         self._detail_workers: set[ApiWorker] = set()
+        self._update_translation_workers: dict[int, ApiWorker] = {}
         self._batch_success = False
         self._batch_failed = False
         self._card_failures: dict[tuple[str, int], str] = {}
@@ -980,10 +981,10 @@ class ModsPage(QWidget):
             (str(getattr(mod, "model", "Mod")).casefold(), mod.mod_id)
             for mod in self._mods.list_installed() if mod.mod_id is not None
         }
-        favorite_ids = self._favorite_ids()
-        known_ids = {card.record.mod_id for card in self._cards}
+        favorite_ids = self._favorite_keys()
+        known_ids = {self._record_key(card.record) for card in self._cards}
         live_favorites = {self._record_key(record): record_to_dict(record)
-                          for record in records if record.mod_id in favorite_ids}
+                          for record in records if self._record_key(record) in favorite_ids}
         changed = False
         for index, item in enumerate(self._settings.favorites):
             cached = record_from_dict(item)
@@ -996,15 +997,15 @@ class ModsPage(QWidget):
             self._settings.save()
         for record in records:
             # При пагинации каталог может «сдвинуться» и отдать уже загруженный мод.
-            if record.mod_id in known_ids:
+            if self._record_key(record) in known_ids:
                 continue
-            known_ids.add(record.mod_id)
+            known_ids.add(self._record_key(record))
             card = ModCard(
                 record,
                 installed=self._record_key(record) in installed_ids,
                 parent=self._grid_holder,
             )
-            card.set_favorite(record.mod_id in favorite_ids)
+            card.set_favorite(self._record_key(record) in favorite_ids)
             card.install_requested.connect(self._on_install_clicked)
             card.details_requested.connect(self._show_mod_details)
             card.favorite_toggled.connect(self._on_favorite_toggled)
@@ -1091,16 +1092,19 @@ class ModsPage(QWidget):
         self._update_counts()
 
     # ------------------------------------------------------------ избранное
-    def _favorite_ids(self) -> set[int]:
-        result: set[int] = set()
+    def _favorite_keys(self) -> set[tuple[str, int]]:
+        result = set()
         for item in self._settings.favorites:
-            if not isinstance(item, dict):
-                continue
-            try:
-                result.add(int(item.get("mod_id")))
-            except (TypeError, ValueError):
-                continue
+            record = record_from_dict(item) if isinstance(item, dict) else None
+            if record is not None:
+                result.add(self._record_key(record))
         return result
+
+    def _favorite_ids(self) -> set[int]:
+        return {mod_id for _, mod_id in self._favorite_keys()}
+
+    def is_favorite(self, record: ModRecord) -> bool:
+        return self._record_key(record) in self._favorite_keys()
 
     def _toggle_favorites(self) -> None:
         self._favorites_only = bool(self._fav_btn.isChecked())
@@ -1118,14 +1122,72 @@ class ModsPage(QWidget):
         if self._closing:
             return
         record = page.record
+        self.cancel_update_translation(page)
         page.loading()
-        fn = (self._client.get_sound_profile if record.model.casefold() == "sound"
-              else self._client.get_mod_profile)
-        worker = ApiWorker(fn, record.mod_id, parent=self)
+        worker = ApiWorker(self._client.get_details_profile, record.model, record.mod_id, parent=self)
         self._detail_workers.add(worker)
         worker.ok.connect(page.set_profile)
         worker.err.connect(page.set_error)
         worker.finished.connect(lambda w=worker: self._detail_finished(w), Qt.ConnectionType.QueuedConnection)
+        worker.start()
+
+    def cancel_update_translation(self, page) -> None:
+        previous = self._update_translation_workers.pop(id(page), None)
+        if previous is not None:
+            previous.requestInterruption()
+
+    def load_update_translation(self, page, profile) -> None:
+        """Only translate short, public changelog notes. Render details first."""
+        if self._closing:
+            return
+        self.cancel_update_translation(page)
+        from copy import deepcopy
+        from PyQt6 import sip
+        from dlmm.api.translation import translate_public_text, TranslationError
+        import time
+        key = id(page)
+        # Do not pass names, files, account/settings, or author prose to translation.
+        copy = deepcopy({k: profile[k] for k in ("updates", "updates_count", "updates_error") if k in profile})
+
+        def run():
+            deadline = time.monotonic() + 30
+            def canceled():
+                return worker.isInterruptionRequested() or time.monotonic() > deadline
+            for update in copy.get("updates", [])[:3]:
+                targets = [(update, "title", "title_original")]
+                targets.extend((c, "text", "original") for c in update.get("changes", [])[:12])
+                for target, key_text, orig in targets:
+                    if canceled():
+                        return copy
+                    if not target.get("needs_ru"):
+                        continue
+                    original = str(target.get(orig) or target.get(key_text) or "")
+                    if not original.strip() or len(original.encode("utf-8")) > 1500:
+                        continue
+                    try:
+                        translated = translate_public_text(original, should_cancel=canceled)
+                    except TranslationError:
+                        return copy
+                    if translated and translated != original:
+                        target[key_text] = translated
+                        target["needs_ru"] = False
+            return copy
+
+        worker = ApiWorker(run, parent=self)
+        self._detail_workers.add(worker)
+        self._update_translation_workers[key] = worker
+
+        def deliver(result):
+            if self._update_translation_workers.get(key) is worker and not sip.isdeleted(page):
+                page.set_translated_updates(result)
+
+        def finished():
+            if self._update_translation_workers.get(key) is worker:
+                self._update_translation_workers.pop(key, None)
+            self._detail_finished(worker)
+
+        worker.ok.connect(deliver, Qt.ConnectionType.QueuedConnection)
+        worker.finished.connect(finished, Qt.ConnectionType.QueuedConnection)
         worker.start()
 
     def detail_install_state(self, record: ModRecord) -> tuple[bool, bool]:
@@ -1144,7 +1206,7 @@ class ModsPage(QWidget):
             dict(item)
             for item in self._settings.favorites
             if isinstance(item, dict)
-            and str(item.get("mod_id")) != str(record.mod_id)
+            and (str(item.get("model") or "Mod").casefold(), str(item.get("mod_id"))) != (record.model.casefold(), str(record.mod_id))
         ]
         if favorite:
             items.append(record_to_dict(record))
@@ -1152,10 +1214,10 @@ class ModsPage(QWidget):
         self._settings.save()
 
         for card in list(self._cards) + list(self._fav_cards.values()):
-            if card.record.mod_id == record.mod_id:
+            if self._record_key(card.record) == self._record_key(record):
                 card.set_favorite(favorite)
         if not favorite:
-            card = self._fav_cards.pop(record.mod_id, None)
+            card = self._fav_cards.pop(self._record_key(record), None)
             if card is not None and all(card is not c for c in self._cards):
                 card.hide()
                 card.deleteLater()
@@ -1171,13 +1233,14 @@ class ModsPage(QWidget):
             (str(getattr(mod, "model", "Mod")).casefold(), mod.mod_id)
             for mod in self._mods.list_installed() if mod.mod_id is not None
         }
-        loaded = {card.record.mod_id: card for card in self._cards}
+        loaded = {self._record_key(card.record): card for card in self._cards}
         wanted: list[ModCard] = []
         for item in self._settings.favorites:
             record = record_from_dict(item) if isinstance(item, dict) else None
             if record is None:
                 continue
-            card = loaded.get(record.mod_id) or self._fav_cards.get(record.mod_id)
+            key = self._record_key(record)
+            card = loaded.get(key) or self._fav_cards.get(key)
             if card is None:
                 card = ModCard(
                     record,
@@ -1189,19 +1252,19 @@ class ModsPage(QWidget):
                 card.favorite_toggled.connect(self._on_favorite_toggled)
                 if record.preview_url:
                     self._load_preview(card)
-                self._fav_cards[record.mod_id] = card
-            elif self._fav_cards.get(record.mod_id) not in (None, card):
+                self._fav_cards[key] = card
+            elif self._fav_cards.get(key) not in (None, card):
                 # Мод загрузился в каталоге — снимок из избранного больше не
                 # нужен, освобождаем его, чтобы не копить скрытые виджеты.
-                stale = self._fav_cards[record.mod_id]
+                stale = self._fav_cards[key]
                 if all(stale is not c for c in self._cards):
                     stale.hide()
                     stale.deleteLater()
-                self._fav_cards[record.mod_id] = card
+                self._fav_cards[key] = card
             card.set_favorite(True)
             wanted.append(card)
 
-        keep = {card.record.mod_id for card in wanted}
+        keep = {self._record_key(card.record) for card in wanted}
         for mod_id, card in list(self._fav_cards.items()):
             if mod_id in keep:
                 continue

@@ -7,7 +7,7 @@ from PyQt6.QtWidgets import QApplication
 from PyQt6.QtTest import QTest
 from PyQt6.QtCore import Qt
 from dlmm.api.gamebanana import (GameBananaClient, ModRecord, ModFile, canonical_profile_url,
-                                  preview_image_urls)
+                                  preview_image_urls, preview_thumbnail_urls)
 from dlmm.ui.mod_details import ModDetailsPage, plain_description
 from dlmm.ui.widgets import ModCard
 
@@ -36,6 +36,7 @@ class ModDetailTests(unittest.TestCase):
         self.assertEqual(len(preview_image_urls(media)), 2)
         self.assertTrue(preview_image_urls(media)[0].endswith("a-original.jpg"))
         self.assertEqual(profile["preview_urls"], preview_image_urls(media))
+        self.assertTrue(preview_thumbnail_urls(media)[profile["preview_urls"][0]].endswith("a.jpg"))
         self.assertIn("Second", plain_description(desc))
         self.assertNotIn("hidden", plain_description(desc))
 
@@ -65,6 +66,29 @@ class ModDetailTests(unittest.TestCase):
             self.assertFalse(dialog.image.pixmap().isNull())
         dialog.close()
 
+    def test_short_update_translation_enriches_only_history(self):
+        page = ModDetailsPage(ModRecord(42, "A"))
+        profile = {"updates": [{"title":"Unknown title", "needs_ru":True,
+                               "changes":[{"kind":"Fix","text":"Unknown note","needs_ru":True}]}],
+                   "license_display": "Условия автора на GameBanana",
+                   "preview_urls":["https://images.gamebanana.com/a.png",
+                                   "https://images.gamebanana.com/b.png"]}
+        emitted = []
+        page.update_translation_requested.connect(emitted.append)
+        with patch.object(page, "_load_current"):
+            page.set_profile(profile)
+            page._select_image(1)
+            self.assertEqual(emitted, [profile])
+            self.assertEqual(page.license_text.text(), "Условия автора на GameBanana")
+            page.set_translated_updates({"updates": [{"title": "Исправление", "changes": [
+                {"kind": "Исправление", "text": "Исправлена камера", "original": "Unknown note"}]}]})
+            self.assertEqual(page._index, 1)
+            self.assertEqual(len(page._urls), 2)
+            from PyQt6.QtWidgets import QLabel
+            self.assertTrue(any(label.text() == "Исправлена камера"
+                                for label in page.update_cards.findChildren(QLabel)))
+        page.close()
+
     def test_card_actions_and_dialog(self):
         record = ModRecord(42, "A", model="Sound")
         card = ModCard(record)
@@ -77,23 +101,51 @@ class ModDetailTests(unittest.TestCase):
             page.source.click()
             self.assertEqual(open_url.call_args.args[0].toString(), "https://gamebanana.com/sounds/42")
         dialog = ModDetailsPage(record)
+        favorites = []
+        dialog.favorite_requested.connect(lambda r, checked: favorites.append((r, checked)))
+        dialog.favorite_btn.click()
+        self.assertEqual(favorites, [(record, True)])
+        self.assertEqual(dialog.favorite_btn.text(), "★")
+        dialog.set_favorite(False)
+        self.assertEqual(favorites, [(record, True)])
+        dialog.share_btn.click()
+        self.assertEqual(QApplication.clipboard().text(), "https://gamebanana.com/sounds/42")
+        self.assertIn("Ссылка скопирована", dialog.breadcrumb.text())
         with patch.object(dialog, "_load_current"):
             dialog.set_profile({"description": "<p>All text</p>",
                                 "preview_urls": ["https://images.gamebanana.com/a.png",
                                                  "https://images.gamebanana.com/b.jpg"],
                                 "files": [ModFile(100,"v1.zip",1,""), ModFile(200,"v2.zip",2,"", description="Variant B")],
-                                "credits": ("Example Author",), "license": "<p>Example License</p>"})
+                                "credits": ("Example Author",), "license": "<p>Example License</p>",
+                                "category": "Skins / Yamato", "hero_name": "Ямато", "sound_status": "Есть",
+                                "updates_count": 1, "updates": [{"title":"Version Update", "version":"2.0", "date": 1700000000,
+                                 "changes":[{"kind":"Fix","text":"Fixed camera issues"}]}]})
             self.assertIn("доступно: 2", dialog.file_count.text())
-            self.assertIn("Example Author", dialog.extra_info.text())
-            self.assertIn("Example License", dialog.extra_info.text())
-            self.assertEqual(dialog.description.text(), "All text")
+            self.assertEqual(dialog.file_choice.count(), 2)
+            self.assertIn("v2.zip", dialog.file_choice.item(1).text())
+            self.assertEqual(len(dialog._thumb_buttons), 2)
+            self.assertIn("Example Author", dialog.char_values["credits"][1].text())
+            self.assertIn("Example License", dialog.license_text.toolTip())
+            self.assertIn("Условия лицензии", dialog.license_text.text())
+            self.assertIn("Ямато", dialog.hero_value.text())
+            self.assertEqual(dialog.char_values["sound"][1].text(), "Есть")
+            from PyQt6.QtWidgets import QLabel
+            texts = [label.text() for label in dialog.update_cards.findChildren(QLabel)]
+            self.assertTrue(any("Обновление" in t for t in texts))
+            self.assertTrue(any("Version Update" in label.toolTip() for label in dialog.update_cards.findChildren(QLabel)))
+            self.assertIn("Исправлено", texts)
+            self.assertIn("Подробности на GameBanana", texts)
+            self.assertTrue(any("Fixed camera issues" in label.toolTip() for label in dialog.update_cards.findChildren(QLabel)))
+            self.assertNotIn("All text", [label.text() for label in dialog.findChildren(QLabel)])
             self.assertTrue(dialog.next.isEnabled())
-            dialog.next.click()
+            dialog._thumb_buttons[1].click()
             self.assertIn("2 из 2", dialog.count.text())
+            self.assertTrue(dialog._thumb_buttons[1].isChecked())
             choices = []
             dialog.install_requested.connect(lambda r, f: choices.append((r,f)))
             dialog.file_choice.setCurrentIndex(1)
-            self.assertIn("Variant B", dialog.file_info.text())
+            self.assertIn("Описание варианта", dialog.file_info.text())
+            self.assertIn("Variant B", dialog.file_info.toolTip())
             dialog.install_btn.click()
             self.assertEqual(choices, [(record, 200)])
             dialog.set_install_state(False, True)
@@ -142,9 +194,28 @@ class DetailNavigationTests(unittest.TestCase):
                     self.assertTrue(w._window_chrome.controls.isVisible())
                     self.assertIn("ГЛАВНАЯ", w._detail_page.breadcrumb.text())
                     self.assertEqual(w._detail_page.record.mod_id, 599927)
-                    self.assertEqual(w._detail_page.description.text(), "text")
+                    self.assertIn("История", w._detail_page.status.text())
+                    from PyQt6.QtWidgets import QLabel
+                    pending = {"updates_count": 1, "updates": [{"title":"Обновление", "changes":[{"kind":"Исправление", "text":"Camera angle adjusted", "original":"Camera angle adjusted", "needs_ru":True}]}]}
+                    with patch("dlmm.api.translation.translate_public_text", return_value="Настроен угол камеры") as translator:
+                        w._mods_page.load_update_translation(w._detail_page, pending)
+                        QTest.qWait(80)
+                        self.assertTrue(translator.called)
+                        self.assertIn("Настроен угол камеры", [l.text() for l in w._detail_page.update_cards.findChildren(QLabel)])
+                    w._detail_page.favorite_btn.click()
+                    self.assertTrue(w._mods_page.is_favorite(record))
+                    self.assertTrue(any(f.get("mod_id") == 599927 for f in Settings.load().favorites))
+                    w._detail_page.share_btn.click()
+                    self.assertEqual(QApplication.clipboard().text(), "https://gamebanana.com/mods/599927")
                     w._detail_page.back_requested.emit()
                     self.assertEqual(w._stack.currentIndex(), 3)
+                    QTest.mouseClick(w._dashboard_page._featured.cover, Qt.MouseButton.LeftButton)
+                    QTest.qWait(50)
+                    self.assertTrue(w._detail_page.favorite_btn.isChecked())
+                    w._detail_page.favorite_btn.click()
+                    self.assertFalse(w._mods_page.is_favorite(record))
+                    self.assertFalse(any(f.get("mod_id") == 599927 for f in Settings.load().favorites))
+                    w._detail_page.back_requested.emit()
                     w._switch_page(0)
                     cat = w._mods_page
                     cat._append_records([ModRecord(i, f"retained Record {i}") for i in range(1, 25)])
